@@ -10,3 +10,45 @@ CREATE TABLE IF NOT EXISTS messages(
     id TEXT UNIQUE,                          -- unique id made by the sender (stops duplicates)
     sender TEXT, recipient TEXT,             -- recipient = a username OR a group name
     is_group INTEGER, body TEXT, ts REAL);""")
+# ---------- users ----------
+def _hash(password, salt):
+    return hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+
+def register(username, password):
+    username = username.strip()
+    if not username or not password or group_exists(username):
+        return False
+    salt = os.urandom(16)                    # random "salt": same password, different hash
+    try:
+        conn.execute("INSERT INTO users VALUES(?,?,?)", (username, salt, _hash(password, salt)))
+        conn.commit()
+        return True
+    except sqlite3.IntegrityError:           # name already taken
+        return False
+
+def check_login(username, password):
+    row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    if not row:
+        return False
+    return hmac.compare_digest(_hash(password, row["salt"]), row["pw_hash"])
+
+def user_exists(name):
+    return conn.execute("SELECT 1 FROM users WHERE username=?", (name,)).fetchone() is not None
+
+def list_users():
+    return [r["username"] for r in conn.execute("SELECT username FROM users ORDER BY username")]
+
+# ---------- groups ----------
+def group_exists(name):
+    return conn.execute("SELECT 1 FROM members WHERE grp=?", (name,)).fetchone() is not None
+
+def is_member(grp, user):
+    return conn.execute("SELECT 1 FROM members WHERE grp=? AND username=?", (grp, user)).fetchone() is not None
+
+def create_group(name, members):
+    for m in members:
+        conn.execute("INSERT OR IGNORE INTO members VALUES(?,?)", (name, m))
+    conn.commit()
+
+def groups_of(user):
+    return [r["grp"] for r in conn.execute("SELECT grp FROM members WHERE username=? ORDER BY grp", (user,))]
