@@ -1,7 +1,10 @@
 from fastapi import FastAPI
+from server.metrics import Metrics
 
 app = FastAPI()
+metrics = Metrics()
+
 
 @app.get("/metrics")
 def get_metrics():
-    return {"active_connections": 0, "messages_per_sec": 0}
+    return metrics.snapshot(active_connections=0)
