@@ -2,14 +2,16 @@ import sqlite3, os, hashlib, hmac, time
 
 conn = sqlite3.connect("chat.db", check_same_thread=False)
 conn.row_factory = sqlite3.Row
-conn.execute("""
+conn.executescript("""
 CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, salt BLOB, pw_hash BLOB);
 CREATE TABLE IF NOT EXISTS members(grp TEXT, username TEXT, PRIMARY KEY(grp, username));
 CREATE TABLE IF NOT EXISTS messages(
     seq INTEGER PRIMARY KEY AUTOINCREMENT,   -- 1, 2, 3... given by the database
     id TEXT UNIQUE,                          -- unique id made by the sender (stops duplicates)
     sender TEXT, recipient TEXT,             -- recipient = a username OR a group name
-    is_group INTEGER, body TEXT, ts REAL);""")
+    is_group INTEGER, body TEXT, ts REAL);
+""")
+
 # ---------- users ----------
 def _hash(password, salt):
     return hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
@@ -52,6 +54,7 @@ def create_group(name, members):
 
 def groups_of(user):
     return [r["grp"] for r in conn.execute("SELECT grp FROM members WHERE username=? ORDER BY grp", (user,))]
+
 # ---------- messages ----------
 def save_message(msg_id, sender, to, is_group, body):
     """Store a message. Returns (row, is_new). The same id twice is stored only once."""
@@ -70,3 +73,15 @@ def row_to_msg(row):
             "body": row["body"], "ts": row["ts"]}
 
 def who_gets(row):
+    """Which usernames should receive this message."""
+    if row["is_group"]:
+        return {r["username"] for r in conn.execute("SELECT username FROM members WHERE grp=?", (row["recipient"],))}
+    return {row["sender"], row["recipient"]}
+
+def messages_since(user, last_seq):
+    """Everything this user may see with seq > last_seq (used for sync and history)."""
+    q = """SELECT * FROM messages WHERE seq > ? AND (
+              (is_group=0 AND (sender=? OR recipient=?))
+           OR (is_group=1 AND recipient IN (SELECT grp FROM members WHERE username=?)))
+           ORDER BY seq"""
+    return [row_to_msg(r) for r in conn.execute(q, (last_seq, user, user, user))]
