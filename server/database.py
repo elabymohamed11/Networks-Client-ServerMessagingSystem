@@ -52,3 +52,21 @@ def create_group(name, members):
 
 def groups_of(user):
     return [r["grp"] for r in conn.execute("SELECT grp FROM members WHERE username=? ORDER BY grp", (user,))]
+# ---------- messages ----------
+def save_message(msg_id, sender, to, is_group, body):
+    """Store a message. Returns (row, is_new). The same id twice is stored only once."""
+    row = conn.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
+    if row:
+        return row, False
+    conn.execute("INSERT INTO messages(id,sender,recipient,is_group,body,ts) VALUES(?,?,?,?,?,?)",
+                 (msg_id, sender, to, int(is_group), body, time.time()))
+    conn.commit()                            # saved on disk BEFORE we acknowledge
+    row = conn.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
+    return row, True
+
+def row_to_msg(row):
+    return {"type": "msg", "seq": row["seq"], "id": row["id"], "from": row["sender"],
+            "to": row["recipient"], "is_group": bool(row["is_group"]),
+            "body": row["body"], "ts": row["ts"]}
+
+def who_gets(row):
