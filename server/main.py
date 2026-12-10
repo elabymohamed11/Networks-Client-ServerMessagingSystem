@@ -1,3 +1,4 @@
+import json
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
@@ -42,17 +43,29 @@ def get_metrics():
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket, token: str = ""):
     user = storage.user_for_token(token)
-    if not user:                       
+    if not user:
         await ws.close(code=4401)
         return
-    await ws.accept()                  
+    await ws.accept()
     manager.add(user, ws)
     try:
-        while True:                    
+        while True:
             text = await ws.receive_text()
             metrics.record_in(len(text.encode("utf-8")))
-            await ws.send_text("server got: " + text)
+            try:
+                frame = json.loads(text)
+                to, body = frame["to"], frame["body"]
+            except (ValueError, KeyError, TypeError):
+                await ws.send_text(json.dumps({"type": "error", "code": "bad_frame"}))
+                continue
+            if not isinstance(body, str) or not body.strip() or not storage.user_exists(to):
+                await ws.send_text(json.dumps({"type": "error", "code": "bad_message"}))
+                continue
+            out = {"type": "chat", "from": user, "to": to, "body": body}
+            sent = await manager.send_to({user, to}, out)
+            metrics.record_message()
+            metrics.record_out(sent)
     except WebSocketDisconnect:
-        pass                           
+        pass
     finally:
-        manager.remove(user, ws)       
+        manager.remove(user, ws)
