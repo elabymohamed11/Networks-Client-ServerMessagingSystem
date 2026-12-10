@@ -1,12 +1,14 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
+from server.connection_manager import ConnectionManager
 from server.database import Database
 from server.metrics import Metrics
 
 app = FastAPI()
-storage = Database("chat.db")    
-metrics = Metrics()       
+storage = Database("chat.db")
+metrics = Metrics()
+manager = ConnectionManager()
 
 
 class Credentials(BaseModel):
@@ -34,4 +36,23 @@ def login(c: Credentials):
 
 @app.get("/metrics")
 def get_metrics():
-    return metrics.snapshot(active_connections=0)
+    return metrics.snapshot(active_connections=manager.count())
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket, token: str = ""):
+    user = storage.user_for_token(token)
+    if not user:                       
+        await ws.close(code=4401)
+        return
+    await ws.accept()                  
+    manager.add(user, ws)
+    try:
+        while True:                    
+            text = await ws.receive_text()
+            metrics.record_in(len(text.encode("utf-8")))
+            await ws.send_text("server got: " + text)
+    except WebSocketDisconnect:
+        pass                           
+    finally:
+        manager.remove(user, ws)       
