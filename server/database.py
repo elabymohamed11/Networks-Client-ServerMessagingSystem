@@ -1,4 +1,6 @@
 import sqlite3, os, hashlib, hmac, time
+import secrets
+from protocols import base  
 
 conn = sqlite3.connect("chat.db", check_same_thread=False)
 conn.row_factory = sqlite3.Row
@@ -33,6 +35,15 @@ def check_login(username, password):
     if not row:
         return False
     return hmac.compare_digest(_hash(password, row["salt"]), row["pw_hash"])
+def create_token(username):
+    token = secrets.token_hex(16)
+    conn.execute("INSERT INTO tokens VALUES(?,?)", (token, username))  # remember who owns it
+    conn.commit()
+    return token
+
+def user_for_token(token):
+    row = conn.execute("SELECT username FROM tokens WHERE token=?", (token,)).fetchone()
+    return row["username"] if row else None
 
 def user_exists(name):
     return conn.execute("SELECT 1 FROM users WHERE username=?", (name,)).fetchone() is not None

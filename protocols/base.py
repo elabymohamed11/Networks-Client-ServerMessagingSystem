@@ -3,6 +3,7 @@ SYNC="SYNC"
 ACK="ACK"
 PING="PING"
 PONG="PONG"
+ERROR="ERROR"
 
 CHAT_TYPES=("direct","group")
 
@@ -11,6 +12,7 @@ SYNC_REQUIRED=("user","since_seq")
 ACK_REQUIRED=("client_msg_id","seq_id")
 PING_REQUIRED=("ts",)
 PONG_REQUIRED=("ts",)
+ERROR_REQUIRED=("code",)
 
 REQUIRED={
     CHAT:CHAT_REQUIRED,
@@ -18,6 +20,7 @@ REQUIRED={
     ACK:ACK_REQUIRED,
     PING:PING_REQUIRED,
     PONG:PONG_REQUIRED,
+    ERROR:ERROR_REQUIRED,
 }
 NUMERIC_FIELDS ={"seq_id":int,"since_seq":int,"ts":float}
 def validate(msg:dict)->None:
@@ -29,5 +32,16 @@ def validate(msg:dict)->None:
     for field in required:
         if field not in msg:
             raise ValueError (f"{t} is missing '{field}'")
+    for field,value in msg.items():
+        if value is None:
+            raise ValueError(f"'{field}' must not be null")
     if t==CHAT and msg["chat_type"] not in CHAT_TYPES:
         raise ValueError("chat_type must be 'direct' or 'group'")
+    if t==CHAT and not isinstance(msg["body"],str):
+        raise ValueError("body must be a string")
+    for field,convert in NUMERIC_FIELDS.items():
+        if field in msg:
+            try:
+                msg[field]=convert(msg[field])
+            except (TypeError,ValueError):
+                raise ValueError(f"'{field}' must be a number")

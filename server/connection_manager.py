@@ -37,13 +37,13 @@ class ConnectionManager:
 
     async def send_to(self, users, frame):
         """Send one message to ONLY the listed users. Returns bytes sent."""
-        text = json.dumps(frame, ensure_ascii=False)
+        text = ws_json.encode(frame) 
         total = 0
         for user in users:
             for ws in list(self.connections.get(user, [])):
                 try:
                     await ws.send_text(text)
-                    total += len(text.encode("utf-8"))
+                    total += ws_json.wire_size(text)
                 except Exception:
                     self.remove(user, ws)   
         return total
@@ -70,6 +70,7 @@ class ConnectionManager:
                         asyncio.create_task(self._close_quietly(ws))   
                     elif tick % PING_EVERY == 0:
                         try:
+                            ping = ws_json.encode({"type": base.PING, "ts": time.time()})
                             await asyncio.wait_for(ws.send_text('{"type": "ping"}'), timeout=2)
                         except Exception:
                             self.remove(user, ws)
