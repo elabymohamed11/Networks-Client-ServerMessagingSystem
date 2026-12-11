@@ -6,10 +6,10 @@ from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket
 from pydantic import BaseModel
 
 from server.connection_manager import ConnectionManager
-from server.fake_storage import FakeStorage
+from server.database import Database
 from server.metrics import Metrics
 
-storage = FakeStorage()
+storage = Database("chat.db")
 metrics = Metrics()
 manager = ConnectionManager()
 
