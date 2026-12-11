@@ -82,7 +82,7 @@ def create_group(g: GroupIn, user: str = Depends(get_user)):
 
 @app.post("/groups/{group}/members")
 def add_member(group: str, m: MemberIn, user: str = Depends(get_user)):
-    if not in storage.is_member(group,user):
+    if not storage.is_member(group,user):
         raise HTTPException(status_code=403, detail="Only members can add people")
     new=m.username.strip().lower()
     if not storage.user_exists(new):
