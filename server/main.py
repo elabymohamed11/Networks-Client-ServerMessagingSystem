@@ -41,7 +41,7 @@ def get_metrics():
 
 
 @app.websocket("/ws")
-async def ws_endpoint(ws: WebSocket, token: str = ""):
+async def ws_endpoint(ws: WebSocket, token: str = "", since: int = 0):
     user = storage.user_for_token(token)
     if not user:
         await ws.close(code=4401)
@@ -49,22 +49,36 @@ async def ws_endpoint(ws: WebSocket, token: str = ""):
     await ws.accept()
     manager.add(user, ws)
     try:
+        # OFFLINE SYNC: send everything this user missed after number `since`
+        for m in storage.messages_since(user, since):
+            text = json.dumps({"type": "chat", **m}, ensure_ascii=False)
+            await ws.send_text(text)
+            metrics.record_out(len(text.encode("utf-8")))
+
         while True:
             text = await ws.receive_text()
             metrics.record_in(len(text.encode("utf-8")))
             try:
                 frame = json.loads(text)
-                to, body = frame["to"], frame["body"]
+                cid, to, body = frame["client_msg_id"], frame["to"], frame["body"]
             except (ValueError, KeyError, TypeError):
                 await ws.send_text(json.dumps({"type": "error", "code": "bad_frame"}))
                 continue
-            if not isinstance(body, str) or not body.strip() or not storage.user_exists(to):
+            if (not isinstance(cid, str) or not cid or not isinstance(to, str)
+                    or not isinstance(body, str) or not body.strip()
+                    or not storage.user_exists(to)):
                 await ws.send_text(json.dumps({"type": "error", "code": "bad_message"}))
                 continue
-            out = {"type": "chat", "from": user, "to": to, "body": body}
-            sent = await manager.send_to({user, to}, out)
+
+            seq_id, is_new = storage.save_message(cid, user, to, body)
+            if is_new:
+                out = {"type": "chat", "seq_id": seq_id, "client_msg_id": cid,
+                       "from": user, "to": to, "body": body}
+                sent = await manager.send_to({user, to}, out)
+                metrics.record_out(sent)
+            ack = {"type": "ack", "client_msg_id": cid, "seq_id": seq_id, "duplicate": not is_new}
+            await ws.send_text(json.dumps(ack))
             metrics.record_message()
-            metrics.record_out(sent)
     except WebSocketDisconnect:
         pass
     finally:
