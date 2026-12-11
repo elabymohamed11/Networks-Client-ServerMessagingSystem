@@ -4,7 +4,7 @@ from protocols import base
 
 conn = sqlite3.connect("chat.db", check_same_thread=False)
 conn.row_factory = sqlite3.Row
-conn.executescript("""
+conn.executescript("""      
 CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, salt BLOB, pw_hash BLOB);
 CREATE TABLE IF NOT EXISTS members(grp TEXT, username TEXT, PRIMARY KEY(grp, username));
 CREATE TABLE IF NOT EXISTS messages(
@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS messages(
     id TEXT UNIQUE,                          -- unique id made by the sender (stops duplicates)
     sender TEXT, recipient TEXT,             -- recipient = a username OR a group name
     is_group INTEGER, body TEXT, ts REAL);
+    CREATE TABLE IF NOT EXISTS tokens(token TEXT PRIMARY KEY, username TEXT);
 """)
 
 # ---------- users ----------
@@ -79,9 +80,17 @@ def save_message(msg_id, sender, to, is_group, body):
     return row, True
 
 def row_to_msg(row):
-    return {"type": "msg", "seq": row["seq"], "id": row["id"], "from": row["sender"],
-            "to": row["recipient"], "is_group": bool(row["is_group"]),
-            "body": row["body"], "ts": row["ts"]}
+    """Turn one database row into a CHAT dict that uses base.py field names."""
+    return {
+        "type": base.CHAT,
+        "seq_id": row["seq"],
+        "client_msg_id": row["id"],
+        "sender": row["sender"],
+        "recipient": row["recipient"],
+        "chat_type": "group" if row["is_group"] else "direct",
+        "body": row["body"],
+        "ts": row["ts"],
+    }
 
 def who_gets(row):
     """Which usernames should receive this message."""

@@ -1,5 +1,5 @@
 import asyncio
-import json
+from protocols import base, ws_json
 import time
 
 PING_EVERY = 3    
@@ -71,6 +71,6 @@ class ConnectionManager:
                     elif tick % PING_EVERY == 0:
                         try:
                             ping = ws_json.encode({"type": base.PING, "ts": time.time()})
-                            await asyncio.wait_for(ws.send_text('{"type": "ping"}'), timeout=2)
+                            await asyncio.wait_for(ws.send_text(ping), timeout=2)
                         except Exception:
                             self.remove(user, ws)
