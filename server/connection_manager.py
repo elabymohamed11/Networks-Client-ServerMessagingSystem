@@ -1,32 +1,75 @@
+import asyncio
 import json
+import time
+
+PING_EVERY = 3    
+DEAD_AFTER = 8    
+
+
 class ConnectionManager:
     def __init__(self):
-        self.connections = {}  
+        self.connections = {}   
+        self.last_seen = {}     
 
     def add(self, username, ws):
         if username not in self.connections:
             self.connections[username] = []
         self.connections[username].append(ws)
+        self.last_seen[ws] = time.monotonic()
+
+    def touch(self, ws):
+        """Call whenever a phone sends us anything: it is alive."""
+        if ws in self.last_seen:
+            self.last_seen[ws] = time.monotonic()
 
     def remove(self, username, ws):
+        """Safe to call many times."""
         if username in self.connections:
             if ws in self.connections[username]:
                 self.connections[username].remove(ws)
             if not self.connections[username]:
                 del self.connections[username]
+        self.last_seen.pop(ws, None)
 
     def count(self):
+        """How many phones are connected right now."""
         return sum(len(conns) for conns in self.connections.values())
 
-        async def send_to(self, users, frame):
-        """Send one message to ONLY the listed users. Returns how many bytes were sent."""
+    async def send_to(self, users, frame):
+        """Send one message to ONLY the listed users. Returns bytes sent."""
         text = json.dumps(frame, ensure_ascii=False)
         total = 0
         for user in users:
-            for ws in list(self.connections.get(user, [])):   # list(...) makes a copy
+            for ws in list(self.connections.get(user, [])):
                 try:
                     await ws.send_text(text)
                     total += len(text.encode("utf-8"))
                 except Exception:
-                    self.remove(user, ws)   # a dead phone is dropped, others are unaffected
-        return total    
+                    self.remove(user, ws)   
+        return total
+
+    @staticmethod
+    async def _close_quietly(ws):
+        try:
+            await asyncio.wait_for(ws.close(), timeout=2)
+        except Exception:
+            pass
+
+    async def heartbeat_loop(self):
+        """Runs forever in the background: ping everyone, drop the silent ones."""
+        tick = 0
+        while True:
+            await asyncio.sleep(1)
+            tick += 1
+            now = time.monotonic()
+            for user, conns in list(self.connections.items()):
+                for ws in list(conns):
+                    if now - self.last_seen.get(ws, now) > DEAD_AFTER:
+                        print(f"heartbeat: dropping {user} (no answer)")
+                        self.remove(user, ws)                          
+                        asyncio.create_task(self._close_quietly(ws))   
+                    elif tick % PING_EVERY == 0:
+                        try:
+                            await asyncio.wait_for(ws.send_text('{"type": "ping"}'), timeout=2)
+                        except Exception:
+                            self.remove(user, ws)
