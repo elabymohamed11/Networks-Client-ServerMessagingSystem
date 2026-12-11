@@ -1,15 +1,13 @@
 import asyncio
-import json
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
+from protocols import base, ws_json
+from server import database as storage
 from server.connection_manager import ConnectionManager
-from server.database import Database
 from server.metrics import Metrics
-
-storage = Database("chat.db")
 metrics = Metrics()
 manager = ConnectionManager()
 
@@ -84,7 +82,7 @@ def create_group(g: GroupIn, user: str = Depends(get_user)):
 
 @app.post("/groups/{group}/members")
 def add_member(group: str, m: MemberIn, user: str = Depends(get_user)):
-    if user not in storage.is_member(group,user):
+    if not in storage.is_member(group,user):
         raise HTTPException(status_code=403, detail="Only members can add people")
     new=m.username.strip().lower()
     if not storage.user_exists(new):
@@ -140,10 +138,10 @@ async def ws_endpoint(ws: WebSocket, token: str = "", since: int = 0):
             if not body.strip():
                 await ws.send_text(error_frame("bad_body", cid))
                 continue
-            if not isinstance(to, str)
+            if not isinstance(to, str):
                 await ws.send_text(error_frame("bad_recipient", cid))
                 continue
-            if chat_kind == "direct" and not storage.user_exists(to):
+            if chat_type == "direct" and not storage.user_exists(to):
                 await ws.send_text(error_frame("unknown_user", cid))
                 continue
             if chat_type == "group" and not storage.is_member(to, user):
