@@ -1,6 +1,8 @@
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 
+from fastapi.responses import FileResponse
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
@@ -46,7 +48,7 @@ async def handle_chat(user, frame):
     """Check, save and deliver one CHAT. Returns the ACK or ERROR to send back. Used by both protocols."""
     cid, to, body = frame["client_msg_id"], frame["recipient"], frame["body"]
     chat_type = frame["chat_type"]
-    if not isinstance(cid, str) or not cid or len(cid) > 64:
+    if not isinstance(cid, str) or not cid or len(cid) > 64 or "\n" in cid:
         return error_msg("bad_client_msg_id")
     if not body.strip():
         return error_msg("bad_body", cid)
@@ -72,7 +74,7 @@ class Credentials(BaseModel):
 @app.post("/register")
 def register(c: Credentials):
     name = c.username.strip().lower()
-    if not name or len(c.password) < 4:
+    if not name or "\n" in name or len(c.password) < 4:
         raise HTTPException(status_code=400, detail="Username required, password at least 4 characters")
     if not storage.register(name, c.password):
         raise HTTPException(status_code=409, detail="Username already taken")
@@ -99,7 +101,7 @@ class MemberIn(BaseModel):
 @app.post("/groups")
 def create_group(g: GroupIn, user: str = Depends(get_user)):
     name = g.name.strip()
-    if not name:
+    if not name or "\n" in name:
         raise HTTPException(status_code=400, detail="Group name required")
     if storage.group_exists(name) or storage.user_exists(name):   # a name must be unique
         raise HTTPException(status_code=409, detail="Name already taken")
@@ -115,6 +117,14 @@ def add_member(group: str, m: MemberIn, user: str = Depends(get_user)):
         raise HTTPException(status_code=404, detail="Unknown user")
     storage.create_group(group,[new])
     return {"ok": True}
+
+
+DASHBOARD = Path(__file__).resolve().parent.parent / "client" / "dashboard.html"
+
+
+@app.get("/dashboard")
+def dashboard():
+    return FileResponse(DASHBOARD)
 
 
 @app.get("/metrics")

@@ -52,3 +52,50 @@ dt { color:var(--soft); } dd { margin:0; font-size:1.75rem; font-weight:600; }
   </section>
 </main>
 <script>
+const $ = id => document.getElementById(id);
+const history = Array.from({length: 60}, () => [0, 0]);
+let last = null;
+
+function size(n) {
+  if (n < 1024) return Math.round(n) + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1048576).toFixed(1) + " MB";
+}
+function duration(s) {
+  s = Math.floor(s);
+  return `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m ${s % 60}s`;
+}
+async function update() {
+  try {
+    const res = await fetch("/metrics", {cache: "no-store", signal: AbortSignal.timeout(3000)});
+    if (!res.ok) throw new Error(res.status);
+    const m = await res.json();
+    let rate = [0, 0];
+    const dt = last ? m.uptime_seconds - last.uptime_seconds : 0;
+    if (dt > 0) rate = [(m.bytes_in - last.bytes_in) / dt, (m.bytes_out - last.bytes_out) / dt];
+    last = m;
+    history.push(rate);
+    history.shift();
+    const peak = Math.max(1, ...history.flat());
+    ["lineIn", "lineOut"].forEach((id, k) =>
+      $(id).setAttribute("points", history.map((h, i) => `${i * 10},${98 - h[k] / peak * 94}`).join(" ")));
+    $("rateIn").textContent = size(rate[0]);
+    $("rateOut").textContent = size(rate[1]);
+    $("peak").textContent = size(Math.max(...history.flat()));
+    $("conns").textContent = m.active_connections;
+    $("msgs").textContent = m.total_messages;
+    $("totalIn").textContent = size(m.bytes_in);
+    $("totalOut").textContent = size(m.bytes_out);
+    $("up").textContent = duration(m.uptime_seconds);
+    $("status").textContent = "Live, updating every second";
+    $("status").className = "";
+  } catch {
+    $("status").textContent = "Can’t reach the server. Check that uvicorn is running; retrying…";
+    $("status").className = "down";
+  }
+  setTimeout(update, 1000);
+}
+update();
+</script>
+</body>
+</html>
