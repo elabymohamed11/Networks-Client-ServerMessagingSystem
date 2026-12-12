@@ -58,7 +58,7 @@ function makeMsgId() {
 
 function getChatKeyForMessage(msg) {
   if (msg.chat_type === "group") {
-    return `group:${msg.group_id}`;
+    return `group:${msg.recipient}`;
   }
   const peer = msg.sender === state.username ? msg.recipient : msg.sender;
   return `direct:${peer}`;
@@ -68,107 +68,112 @@ function setStatus(online, label) {
   statusBadge.textContent = label || (online ? "Connected" : "Reconnecting...");
   statusBadge.className = `status-badge ${online ? "online" : "offline"}`;
 }
+// ---------- HTTP helper ----------
+async function api(path, method = "GET", body) {
+  const r = await fetch(path, {
+    method,
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + state.token },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || r.status);
+  return d;
+}
 
-// -------------------- PROTOCOL B: CSEN/1.0 ENCODER & DECODER --------------------
+// ---------- Protocol B: CSEN/1.0 ----------
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8");
 
-function encodeCsenFrame(fields, bodyStr) {
-  const bodyBytes = utf8Encoder.encode(bodyStr);
-  const lines = ["CSEN/1.0"];
-  for (const [k, v] of Object.entries(fields)) {
-    const clean = v === null || v === undefined ? "" : String(v).replace(/[\r\n]/g, "");
-    lines.push(`${k}: ${clean}`);
+function encodeFrame(msg) {
+  const body = utf8Encoder.encode(msg.body ?? "");
+  let head = "CSEN/1.0\n";
+  for (const [k, v] of Object.entries(msg)) {
+    if (k !== "body") head += `${k.toUpperCase().replace(/_/g, "-")}:${v}\n`;
   }
-  lines.push(`BODY-LEN: ${bodyBytes.length}`);
-  const headerBytes = utf8Encoder.encode(lines.join("\n") + "\n\n");
-  const combined = new Uint8Array(headerBytes.length + bodyBytes.length);
-  combined.set(headerBytes, 0);
-  combined.set(bodyBytes, headerBytes.length);
-  return combined;
+  const h = utf8Encoder.encode(head + `BODY-LEN:${body.length}\n\n`);
+  const out = new Uint8Array(h.length + body.length);
+  out.set(h); out.set(body, h.length);
+  return out;
 }
 
-function findDoubleNewline(bytes, start) {
-  for (let i = start; i < bytes.length - 1; i++) {
-    if (bytes[i] === 10 && bytes[i + 1] === 10) return i;
-  }
-  return -1;
-}
-
-function decodeCsenBatch(arrayBuffer) {
-  const raw = new Uint8Array(arrayBuffer);
-  const sep = findDoubleNewline(raw, 0);
-  if (sep === -1) return [];
-  const topLines = utf8Decoder.decode(raw.slice(0, sep)).split("\n");
-  let count = 0;
-  for (const line of topLines.slice(1)) {
-    if (line.toUpperCase().startsWith("COUNT:")) {
-      count = parseInt(line.split(":")[1].trim(), 10) || 0;
+function decodeFrames(buf) {
+  const frames = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    let end = pos;
+    while (end < buf.length - 1 && !(buf[end] === 10 && buf[end + 1] === 10)) end++;
+    if (end >= buf.length - 1) break;
+    const lines = utf8Decoder.decode(buf.subarray(pos, end)).split("\n");
+    if (lines[0] !== "CSEN/1.0") break;
+    const m = {};
+    for (const line of lines.slice(1)) {
+      const c = line.indexOf(":");
+      m[line.slice(0, c).toLowerCase().replace(/-/g, "_")] = line.slice(c + 1);
     }
+    const start = end + 2, n = Number(m.body_len);
+    if (m.type === "CHAT") m.body = utf8Decoder.decode(buf.subarray(start, start + n));
+    if (m.seq_id !== undefined) m.seq_id = Number(m.seq_id);
+    if (m.ts !== undefined) m.ts = Number(m.ts);
+    frames.push(m);
+    pos = start + n;
   }
-
-  let offset = sep + 2;
-  const messages = [];
-  for (let i = 0; i < count; i++) {
-    while (offset < raw.length && raw[offset] === 10) offset++;
-    const fSep = findDoubleNewline(raw, offset);
-    if (fSep === -1) break;
-    const hLines = utf8Decoder.decode(raw.slice(offset, fSep)).split("\n");
-    const headers = {};
-    for (const line of hLines.slice(1)) {
-      const idx = line.indexOf(":");
-      if (idx !== -1) {
-        headers[line.slice(0, idx).trim().toUpperCase()] = line.slice(idx + 1).trim();
-      }
-    }
-    const bodyLen = parseInt(headers["BODY-LEN"] || "0", 10);
-    const bodyStart = fSep + 2;
-    const bodyEnd = bodyStart + bodyLen;
-    const body = utf8Decoder.decode(raw.slice(bodyStart, bodyEnd));
-    offset = bodyEnd;
-
-    messages.push({
-      seq_id: parseInt(headers["SEQ-ID"], 10),
-      client_msg_id: headers["CLIENT-MSG-ID"],
-      sender: headers["SENDER"],
-      recipient: headers["RECIPIENT"] || null,
-      group_id: headers["GROUP-ID"] ? parseInt(headers["GROUP-ID"], 10) : null,
-      chat_type: headers["CHAT-TYPE"] || "direct",
-      protocol: headers["PROTOCOL"] || "HTTP-CUSTOM",
-      created_at: parseFloat(headers["CREATED-AT"] || "0"),
-      body,
-    });
-  }
-  return messages;
+  return frames;
 }
 
-// -------------------- INGESTING MESSAGES (ZERO DUPLICATES!) --------------------
+async function csen(frame) {
+  const res = await fetch("/csen", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + state.token },
+    body: encodeFrame(frame),
+    signal: AbortSignal.timeout(5000),
+  });
+  return decodeFrames(new Uint8Array(await res.arrayBuffer()));
+}
+
+// ---------- incoming frames (both protocols) ----------
+function activeKey() {
+  return state.activeChat ? `${state.activeChat.type}:${state.activeChat.id}` : null;
+}
+
+function renderMessages() {
+  if (!state.activeChat) return;
+  messagesBox.innerHTML = "";
+  for (const m of state.messagesByChat[activeKey()] || []) appendMessageBubble(m);
+}
+
 function ingestMessage(msg) {
-  if (!msg || !msg.client_msg_id) return;
-  if (msg.seq_id && msg.seq_id > state.lastSeqId) {
-    state.lastSeqId = msg.seq_id;
-  }
-  if (state.seenClientMsgIds.has(msg.client_msg_id)) {
-    return; // Deduplicated!
-  }
-  state.seenClientMsgIds.add(msg.client_msg_id);
-
+  if (msg.seq_id > state.lastSeqId) state.lastSeqId = msg.seq_id;
   const key = getChatKeyForMessage(msg);
-  if (!state.messagesByChat[key]) state.messagesByChat[key] = [];
-  state.messagesByChat[key].push(msg);
-
-  const activeKey = state.activeChat
-    ? `${state.activeChat.type}:${state.activeChat.id}`
-    : null;
-
-  if (activeKey === key) {
-    appendMessageBubble(msg);
-  } else {
-    state.unreadByChat[key] = (state.unreadByChat[key] || 0) + 1;
-    renderSidebar();
+  const list = state.messagesByChat[key] || (state.messagesByChat[key] = []);
+  const old = list.find((m) => m.client_msg_id === msg.client_msg_id);
+  if (old) Object.assign(old, msg, { pending: false });      // no duplicates
+  else {
+    list.push(msg);
+    if (key !== activeKey() && msg.sender !== state.username) {
+      state.unreadByChat[key] = (state.unreadByChat[key] || 0) + 1;
+      renderSidebar();
+    }
   }
+  list.sort((a, b) => a.ts - b.ts);
+  if (key === activeKey()) renderMessages();
 }
 
+function settle(id, error) {                 // the server answered one of our messages
+  state.outbox = state.outbox.filter((f) => f.client_msg_id !== id);
+  for (const list of Object.values(state.messagesByChat)) {
+    const m = list.find((x) => x.client_msg_id === id);
+    if (m) { m.pending = false; m.failed = error; }
+  }
+  renderMessages();
+}
+
+function handle(f) {
+  if (f.type === "CHAT") ingestMessage(f);
+  else if (f.type === "ACK") settle(f.client_msg_id);
+  else if (f.type === "ERROR" && f.client_msg_id) settle(f.client_msg_id, f.code);
+  else if (f.type === "PING" && state.ws?.readyState === WebSocket.OPEN)
+    state.ws.send(JSON.stringify({ type: "PONG", ts: f.ts }));
+}
 // -------------------- RENDERING UI --------------------
 function renderSidebar() {
   usersList.innerHTML = "";
@@ -221,7 +226,7 @@ function renderSidebar() {
     }
 
     li.addEventListener("click", () =>
-      selectChat("group", g.group_id, `# ${g.name} (${g.members.join(", ")})`)
+      selectChat("group", g.group_id, `# ${g.name}`)
     );
     groupsList.appendChild(li);
   }
@@ -257,14 +262,15 @@ function appendMessageBubble(msg) {
 
   const meta = document.createElement("div");
   meta.className = "msg-meta";
-  const ts = msg.created_at
-    ? new Date(msg.created_at * 1000).toLocaleTimeString([], {
+  const ts = msg.ts
+    ? new Date(msg.ts * 1000).toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
         second: "2-digit",
       })
     : "";
-  meta.textContent = `${msg.sender} • ${ts} • ${msg.protocol}`;
+  meta.textContent = `${msg.sender} • ${ts}` +
+    (msg.pending ? " • sending" : "") + (msg.failed ? ` • not sent: ${msg.failed}` : "");
 
   const bodyDiv = document.createElement("div");
   bodyDiv.className = "msg-body";
@@ -277,176 +283,98 @@ function appendMessageBubble(msg) {
   messagesBox.scrollTop = messagesBox.scrollHeight;
 }
 
-// -------------------- TRANSPORT CONTROLLER (SWITCH BETWEEN PROTOCOL A & B) --------------------
+// ---------- transports ----------
+let pollRun = 0, lastRx = 0, flushing = false;
+const sentOnSocket = new Set();
+state.outbox = [];
+
 function stopTransports() {
-  if (state.wsReconnectTimer) {
-    clearTimeout(state.wsReconnectTimer);
-    state.wsReconnectTimer = null;
-  }
+  pollRun++;                                  // ends any old polling loop
+  clearTimeout(state.wsReconnectTimer);
   if (state.ws) {
-    state.ws.onclose = null;
-    state.ws.onerror = null;
-    try {
-      state.ws.close();
-    } catch (_) {}
+    state.ws.onopen = state.ws.onmessage = state.ws.onclose = null;
+    state.ws.close();
     state.ws = null;
-  }
-  state.pollingActive = false;
-  if (state.pollAbort) {
-    state.pollAbort.abort();
-    state.pollAbort = null;
   }
 }
 
 function startActiveTransport() {
   stopTransports();
   if (!state.token) return;
-  if (state.protocol === "WS-JSON") {
-    connectWebSocket();
-  } else {
-    startHttpLongPoll();
-  }
+  if (state.protocol === "WS-JSON") connectWebSocket();
+  else pollLoop(pollRun);
 }
 
-// Protocol A: WebSocket + JSON
-function connectWebSocket() {
-  if (!state.token || state.protocol !== "WS-JSON") return;
-  const wsProto = location.protocol === "https:" ? "wss" : "ws";
-  const url = `${wsProto}://${location.host}/ws?token=${encodeURIComponent(
-    state.token
-  )}&since=${state.lastSeqId}`;
-  const ws = new WebSocket(url);
+function connectWebSocket() {                 // Protocol A
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${scheme}://${location.host}/ws?token=${state.token}&since=${state.lastSeqId}`);
   state.ws = ws;
-
-  ws.onopen = () => {
-    setStatus(true, "Connected (WS-JSON)");
-  };
-
-  ws.onmessage = (evt) => {
-    try {
-      const data = JSON.parse(evt.data);
-      if (data.type === "PING") {
-        ws.send(JSON.stringify({ type: "PONG" }));
-      } else if (data.type === "SYNC") {
-        if (data.users) state.users = data.users;
-        if (data.groups) state.groups = data.groups;
-        renderSidebar();
-        for (const m of data.messages || []) ingestMessage(m);
-      } else if (data.type === "CHAT") {
-        ingestMessage(data.message);
-      } else if (data.type === "USERS") {
-        state.users = data.users || [];
-        renderSidebar();
-      } else if (data.type === "GROUP_NEW" && data.group) {
-        if (!state.groups.some((g) => g.group_id === data.group.group_id)) {
-          state.groups.push(data.group);
-          renderSidebar();
-        }
-      }
-    } catch (_) {}
-  };
-
+  lastRx = Date.now();
+  sentOnSocket.clear();
+  ws.onopen = () => { lastRx = Date.now(); setStatus(true, "Connected (A)"); flush(); };
+  ws.onmessage = (e) => { lastRx = Date.now(); handle(JSON.parse(e.data)); };
   ws.onclose = () => {
-    setStatus(false, "Reconnecting...");
-    if (state.token && state.protocol === "WS-JSON") {
-      state.wsReconnectTimer = setTimeout(connectWebSocket, 1500);
-    }
-  };
-
-  ws.onerror = () => {
-    try {
-      ws.close();
-    } catch (_) {}
+    setStatus(false);
+    state.wsReconnectTimer = setTimeout(connectWebSocket, 1500);
   };
 }
 
-// Protocol B: Custom CSEN/1.0 over HTTP Long-Polling
-async function startHttpLongPoll() {
-  state.pollingActive = true;
-  while (state.pollingActive && state.token && state.protocol === "HTTP-CUSTOM") {
+async function pollLoop(run) {                // Protocol B
+  while (run === pollRun && state.token) {
     try {
-      state.pollAbort = new AbortController();
-      const url = `/api/custom/poll?token=${encodeURIComponent(
-        state.token
-      )}&session_id=${encodeURIComponent(state.sessionId)}&since=${state.lastSeqId}`;
-      const resp = await fetch(url, { signal: state.pollAbort.signal });
-      if (!resp.ok) throw new Error("Poll failed");
-      setStatus(true, "Connected (HTTP-CUSTOM)");
-      const buf = await resp.arrayBuffer();
-      const msgs = decodeCsenBatch(buf);
-      for (const m of msgs) ingestMessage(m);
-    } catch (err) {
-      if (!state.pollingActive) break;
-      setStatus(false, "Reconnecting...");
-      await new Promise((r) => setTimeout(r, 1500));
-    }
+      const frames = await csen({ type: "SYNC", user: state.username, since_seq: state.lastSeqId });
+      setStatus(true, "Connected (B)");
+      frames.forEach(handle);
+      await flush();
+    } catch (e) { setStatus(false); }
+    await new Promise((r) => setTimeout(r, 700));
   }
 }
 
-// Refresh users & groups list
+async function flush() {                      // send everything still waiting
+  if (state.protocol === "WS-JSON") {
+    if (state.ws?.readyState !== WebSocket.OPEN) return;
+    for (const f of state.outbox)
+      if (!sentOnSocket.has(f.client_msg_id)) {
+        sentOnSocket.add(f.client_msg_id);
+        state.ws.send(JSON.stringify(f));
+      }
+    return;
+  }
+  if (flushing) return;
+  flushing = true;
+  try {
+    while (state.outbox.length) handle((await csen(state.outbox[0]))[0]);
+  } catch (e) { /* offline: retry on the next poll */ }
+  flushing = false;
+}
+
 async function refreshUsersAndGroups() {
   if (!state.token) return;
   try {
-    const resp = await fetch(`/api/state?token=${encodeURIComponent(state.token)}`);
-    if (!resp.ok) return;
-    const data = await resp.json();
-    state.users = data.users || [];
-    state.groups = data.groups || [];
+    state.users = await api("/users");
+    state.groups = (await api("/groups")).map((name) => ({ group_id: name, name, members: [] }));
     renderSidebar();
-  } catch (_) {}
+  } catch (e) {}
 }
 
-// Instant reconnect trigger when phone turns off airplane mode!
-window.addEventListener("online", () => {
-  if (state.token) {
-    refreshUsersAndGroups();
-    startActiveTransport();
-  }
-});
+setInterval(refreshUsersAndGroups, 5000);
+setInterval(() => {                           // reconnect a silent WebSocket
+  if (state.token && state.protocol === "WS-JSON" && Date.now() - lastRx > 8000) startActiveTransport();
+}, 1000);
+window.addEventListener("online", () => state.token && startActiveTransport());
 
-// -------------------- SENDING MESSAGES --------------------
-async function sendChatMessage(bodyText) {
-  if (!state.activeChat || !bodyText.length) return;
-  const clientMsgId = makeMsgId();
-  const isGroup = state.activeChat.type === "group";
-
-  if (state.protocol === "WS-JSON") {
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-      alert("You are currently offline. Please wait for reconnection.");
-      return;
-    }
-    state.ws.send(
-      JSON.stringify({
-        type: "CHAT",
-        client_msg_id: clientMsgId,
-        recipient: isGroup ? null : state.activeChat.id,
-        group_id: isGroup ? state.activeChat.id : null,
-        body: bodyText,
-      })
-    );
-  } else {
-    const frameBytes = encodeCsenFrame(
-      {
-        TYPE: "CHAT",
-        TOKEN: state.token,
-        "SESSION-ID": state.sessionId,
-        "CLIENT-MSG-ID": clientMsgId,
-        RECIPIENT: isGroup ? "" : state.activeChat.id,
-        "GROUP-ID": isGroup ? state.activeChat.id : "",
-      },
-      bodyText
-    );
-    const resp = await fetch("/api/custom/send", {
-      method: "POST",
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
-      body: frameBytes,
-    });
-    if (!resp.ok) {
-      alert("Send failed — check your connection.");
-    }
-  }
+// ---------- sending ----------
+function sendChatMessage(body) {
+  if (!state.activeChat || !body.trim()) return;
+  const frame = {
+    type: "CHAT", client_msg_id: makeMsgId(), sender: state.username,
+    recipient: state.activeChat.id, chat_type: state.activeChat.type, body,
+  };
+  state.outbox.push(frame);
+  ingestMessage({ ...frame, ts: Date.now() / 1000, pending: true });
+  flush();
 }
-
 // -------------------- EVENT LISTENERS --------------------
 tabLogin.addEventListener("click", () => {
   state.authMode = "login";
@@ -467,40 +395,19 @@ tabRegister.addEventListener("click", () => {
 authForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   authError.hidden = true;
-  const endpoint = state.authMode === "register" ? "/api/register" : "/api/login";
+  const creds = { username: usernameInput.value.trim(), password: passwordInput.value };
   try {
-    const resp = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        username: usernameInput.value.trim(),
-        password: passwordInput.value,
-      }),
-    });
-    const data = await resp.json();
-    if (!resp.ok || !data.ok) {
-      authError.textContent = data.error || "Authentication failed.";
-      authError.hidden = false;
-      return;
-    }
-
-    state.username = data.username;
-    state.token = data.token;
-    state.users = data.users || [];
-    state.groups = data.groups || [];
-    state.messagesByChat = {};
-    state.unreadByChat = {};
-    state.seenClientMsgIds = new Set();
-    state.lastSeqId = 0;
-    state.activeChat = null;
-
-    meLabel.textContent = state.username;
+    if (state.authMode === "register") await api("/register", "POST", creds);
+    const d = await api("/login", "POST", creds);
+    state.username = d.username;
+    state.token = d.token;
+    meLabel.textContent = d.username;
     authScreen.hidden = true;
     chatScreen.hidden = false;
-    renderSidebar();
+    await refreshUsersAndGroups();
     startActiveTransport();
-  } catch (_) {
-    authError.textContent = "Could not reach the server.";
+  } catch (e) {
+    authError.textContent = e.message;
     authError.hidden = false;
   }
 });
