@@ -3,7 +3,7 @@
 
 CSEN 503, Winter 2026. A chat system where one laptop runs the server and each team member's phone is a client (a mobile web page). It implements two application-layer protocols, user accounts with saved history, and group chat.
 
-**Team:** <Mohamed Ismail>, <Mohamed Ahmed>, <Hmaza Hussein>, <Moaz Haggag>
+**Team:** <Mohamed Ismail>, <Mohamed Ahmed>, <Hamza Hussein>, <Moaz Haggag>
 **TA:** <Hana>
 
 ## Features
