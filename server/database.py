@@ -1,7 +1,7 @@
 import sqlite3, os, hashlib, hmac, time
 import secrets
-from protocols import base  
-
+from protocols import base 
+ 
 conn = sqlite3.connect("chat.db", check_same_thread=False)
 conn.row_factory = sqlite3.Row
 conn.executescript("""      

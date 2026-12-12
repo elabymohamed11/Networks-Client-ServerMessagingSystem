@@ -59,6 +59,8 @@ async def handle_chat(user, frame):
     if chat_type == "group" and not storage.is_member(to, user):
         return error_msg("not_a_member", cid)
     row, is_new = storage.save_message(cid, user, to, chat_type == "group", body)
+    if row["sender"] != user:
+    return error_msg("id_taken", cid)
     if is_new:
         sent = await manager.send_to(storage.who_gets(row), storage.row_to_msg(row))
         metrics.record_out(sent)
@@ -167,7 +169,11 @@ async def csen_endpoint(request: Request, user: str = Depends(get_user)):
     if frame["type"] != base.CHAT:
         return reply(http_protocol_b.encode(error_msg("unknown_type")), 400)
 
+    try:
     result = await handle_chat(user, frame)
+except Exception as e:
+    print("chat error:", e)
+    result = error_msg("server_error", frame.get("client_msg_id"))
     status = 400 if result["type"] == base.ERROR else 200
     return reply(http_protocol_b.encode(result), status)
 
@@ -207,7 +213,12 @@ async def ws_endpoint(ws: WebSocket, token: str = "", since: int = 0):
             if kind != base.CHAT:
                 await ws.send_text(error_frame("unknown_type"))
                 continue
-            await ws.send_text(ws_json.encode(await handle_chat(user, frame)))
+           try:
+    reply = await handle_chat(user, frame)
+except Exception as e:
+    print("chat error:", e)
+    reply = error_msg("server_error", frame.get("client_msg_id"))
+await ws.send_text(ws_json.encode(reply))
     except WebSocketDisconnect:
         pass
     except Exception as e:

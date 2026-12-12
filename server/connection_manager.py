@@ -39,23 +39,26 @@ class ConnectionManager:
         now = time.monotonic()
         http = sum(1 for t in self.last_poll.values() if now - t < POLL_ALIVE)
         return sum(len(c) for c in self.connections.values()) + http
-        
+
     def count(self):
         """How many phones are connected right now."""
         return sum(len(conns) for conns in self.connections.values())
 
     async def send_to(self, users, frame):
-        """Send one message to ONLY the listed users. Returns bytes sent."""
-        text = ws_json.encode(frame) 
-        total = 0
-        for user in users:
-            for ws in list(self.connections.get(user, [])):
-                try:
-                    await ws.send_text(text)
-                    total += ws_json.wire_size(text)
-                except Exception:
-                    self.remove(user, ws)   
-        return total
+    """Send one message to ONLY the listed users. Returns bytes sent."""
+    text = ws_json.encode(frame)
+    size = ws_json.wire_size(text)
+
+    async def one(user, ws):
+        try:
+            await asyncio.wait_for(ws.send_text(text), timeout=2)
+            return size
+        except Exception:
+            self.remove(user, ws)
+            return 0
+
+    jobs = [one(u, w) for u in users for w in list(self.connections.get(u, []))]
+    return sum(await asyncio.gather(*jobs))
 
     @staticmethod
     async def _close_quietly(ws):
