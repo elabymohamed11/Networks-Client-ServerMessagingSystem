@@ -9,13 +9,17 @@ DEAD_AFTER = 8
 class ConnectionManager:
     def __init__(self):
         self.connections = {}   
-        self.last_seen = {}     
+        self.last_seen = {}   
+        self.last_poll={}  
 
     def add(self, username, ws):
         if username not in self.connections:
             self.connections[username] = []
         self.connections[username].append(ws)
         self.last_seen[ws] = time.monotonic()
+
+    def touch_poll(self, user):
+        self.last_poll[user] = time.monotonic()
 
     def touch(self, ws):
         """Call whenever a phone sends us anything: it is alive."""
@@ -31,6 +35,11 @@ class ConnectionManager:
                 del self.connections[username]
         self.last_seen.pop(ws, None)
 
+    def count(self):
+        now = time.monotonic()
+        http = sum(1 for t in self.last_poll.values() if now - t < POLL_ALIVE)
+        return sum(len(c) for c in self.connections.values()) + http
+        
     def count(self):
         """How many phones are connected right now."""
         return sum(len(conns) for conns in self.connections.values())

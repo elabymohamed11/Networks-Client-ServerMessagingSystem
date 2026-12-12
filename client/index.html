@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CSEN chat</title>
+<style>
+:root{--bg:#f3f5f8;--panel:#fff;--ink:#17202e;--soft:#6a7585;--line:#d5dbe4;--accent:#0b6e8a;--me:#d6eef5;--them:#eceff3;--bad:#b42318}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1824;--panel:#172334;--ink:#e8eef5;--soft:#93a3b8;--line:#2b3d55;--accent:#4cc3df;--me:#1d4a5a;--them:#22324a;--bad:#ff8a80}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,"Segoe UI",sans-serif}
+button,input,select{font:inherit;color:inherit}
+button{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer}
+button.ghost{background:none;color:var(--accent);border:1px solid var(--line)}
+input,select{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:9px;width:100%}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#login{max-width:340px;margin:12vh auto;padding:0 16px;display:grid;gap:10px}
+#login h1{margin:0 0 4px;font-size:1.5rem}
+#login .row{display:flex;gap:8px}
+#err{color:var(--bad);min-height:1.4em;margin:0}
+#app{height:100%;display:flex}
+#side{width:300px;border-right:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column}
+#side header,#chat header{padding:10px 12px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;justify-content:space-between}
+#status{font-size:.85rem;color:var(--soft)}
+#list{overflow:auto;flex:1}
+#list button{display:flex;justify-content:space-between;width:100%;background:none;color:var(--ink);border-radius:0;border-bottom:1px solid var(--line);padding:12px;text-align:left}
+#list button.on{background:var(--me)}
+.tag{color:var(--soft);font-size:.8rem}
+.badge{background:var(--accent);color:#fff;border-radius:10px;padding:0 7px;font-size:.8rem}
+#chat{flex:1;display:flex;flex-direction:column;min-width:0}
+#msgs{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:6px}
+.m{max-width:80%;padding:7px 10px;border-radius:10px;background:var(--them);align-self:flex-start;white-space:pre-wrap;overflow-wrap:anywhere}
+.m.me{background:var(--me);align-self:flex-end}
+.m.pend{opacity:.55}
+.m small{display:block;color:var(--soft)}
+.m .f{color:var(--bad);font-size:.8rem}
+#send{display:flex;gap:8px;padding:10px;border-top:1px solid var(--line);background:var(--panel)}
+#empty{margin:auto;color:var(--soft)}
+#back{display:none}
+@media (max-width:700px){
+ #side{width:100%}
+ #chat{display:none}
+ #app.open #side{display:none}
+ #app.open #chat{display:flex}
+ #back{display:inline-block}
+}
+</style>
+</head>
+<body>
+<form id="login" onsubmit="return false">
+  <h1>CSEN chat</h1>
+  <input id="u" placeholder="Username" autocomplete="username" autocapitalize="none">
+  <input id="p" type="password" placeholder="Password (4+ characters)" autocomplete="current-password">
+  <select id="proto" aria-label="Protocol">
+    <option value="A">Protocol A: WebSocket + JSON</option>
+    <option value="B">Protocol B: HTTP + CSEN frames</option>
+  </select>
+  <div class="row"><button id="bLogin">Log in</button><button id="bReg" class="ghost">Register and log in</button></div>
+  <p id="err" role="alert"></p>
+</form>
+
+<div id="app" hidden>
+  <div id="side">
+    <header><strong id="who"></strong><span id="status">connecting</span></header>
+    <div id="list"></div>
+    <header><button id="bGroup" class="ghost">New group</button><button id="bOut" class="ghost">Log out</button></header>
+  </div>
+  <div id="chat">
+    <header>
+      <span><button id="back" class="ghost">Back</button> <strong id="title"></strong></span>
+      <button id="bAdd" class="ghost" hidden>Add member</button>
+    </header>
+    <div id="msgs"><p id="empty">Choose a chat on the left.</p></div>
+    <div id="send">
+      <input id="text" placeholder="Message" autocomplete="off">
+      <button id="bSend">Send</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+// ---------- state ----------
+let token = "", me = "", protocol = "A", loggedIn = false;
+let lastSeq = 0;
+let ws = null, lastRx = 0, current = null, flushing = false;
+const chats = new Map();
+const logs = {};
+const unread = {};
+const outbox = [];
+const sentA = new Set();
+
+function newId() { return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10); }
+function setStatus(s) { $("status").textContent = s; }
+
+// ---------- HTTP helpers ----------
+async function api(path, method = "GET", body) {
+  const r = await fetch(path, {
+    method,
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || r.status);
+  return d;
+}
+
+// ---------- Protocol B: CSEN/1.0 frames ----------
+function encodeFrame(msg) {
+  const body = enc.encode(msg.body ?? "");
+  let head = "CSEN/1.0\n";
+  for (const [k, v] of Object.entries(msg)) {
+    if (k === "body") continue;
+    head += `${k.toUpperCase().replace(/_/g, "-")}:${v}\n`;
+  }
+  head += `BODY-LEN:${body.length}\n\n`;
+  const h = enc.encode(head), out = new Uint8Array(h.length + body.length);
+  out.set(h); out.set(body, h.length);
+  return out;
+}
+function decodeFrames(buf) {
+  const frames = []; let pos = 0;
+  while (pos < buf.length) {
+    let end = -1;
+    for (let i = pos; i < buf.length - 1; i++)
+      if (buf[i] === 10 && buf[i + 1] === 10) { end = i; break; }
+    if (end < 0) break;
+    const lines = dec.decode(buf.subarray(pos, end)).split("\n");
+    if (lines[0] !== "CSEN/1.0") throw new Error("bad frame");
+    const m = {};
+    for (const line of lines.slice(1)) {
+      const c = line.indexOf(":");
+      m[line.slice(0, c).toLowerCase().replace(/-/g, "_")] = line.slice(c + 1);
+    }
+    const n = parseInt(m.body_len, 10); delete m.body_len;
+    const start = end + 2;
+    if (start + n > buf.length) break;
+    if (m.type === "CHAT") m.body = dec.decode(buf.subarray(start, start + n));
+    if (m.seq_id !== undefined) m.seq_id = parseInt(m.seq_id, 10);
+    frames.push(m);
+    pos = start + n;
+  }
+  return frames;
+}
+async function csen(frame) {
+  const res = await fetch("/csen", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token },
+    body: encodeFrame(frame),
+    cache: "no-store",
+    signal: AbortSignal.timeout(5000),
+  });
+  return decodeFrames(new Uint8Array(await res.arrayBuffer()));
+}
+async function pollLoop() {
+  while (loggedIn && protocol === "B") {
+    try {
+      const frames = await csen({ type: "SYNC", user: me, since_seq: lastSeq });
+      setStatus("online");
+      frames.forEach(handle);
+      await flush();
+    } catch (e) { setStatus("offline"); }
+    await new Promise(r => setTimeout(r, 700));
+  }
+}
+
+// ---------- Protocol A: WebSocket + JSON ----------
+function connectWS() {
+  if (!loggedIn || protocol !== "A") return;
+  if (ws) { ws.onopen = ws.onmessage = ws.onclose = null; try { ws.close(); } catch (e) {} }
+  const s = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?token=${token}&since=${lastSeq}`);
+  ws = s; lastRx = Date.now(); sentA.clear(); setStatus("connecting");
+  s.onopen = () => { lastRx = Date.now(); setStatus("online"); flush(); };
+  s.onmessage = e => { lastRx = Date.now(); try { handle(JSON.parse(e.data)); } catch (err) {} };
+  s.onclose = () => { if (ws === s) { setStatus("offline"); setTimeout(connectWS, 1000); } };
+}
+
+// ---------- shared frame handling ----------
+function handle(f) {
+  if (f.type === "CHAT") { if (f.seq_id > lastSeq) lastSeq = f.seq_id; showMessage(f); }
+  else if (f.type === "ACK") settle(f.client_msg_id, null);
+  else if (f.type === "ERROR" && f.client_msg_id) settle(f.client_msg_id, f.code);
+  else if (f.type === "PING" && ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "PONG", ts: f.ts }));
+}
+function settle(id, err) {
+  const i = outbox.findIndex(f => f.client_msg_id === id);
+  if (i >= 0) outbox.splice(i, 1);
+  for (const k in logs) {
+    const e = logs[k].find(x => x.client_msg_id === id);
+    if (e) { e.pending = false; if (err) e.failed = err; }
+  }
+  renderMsgs();
+}
+function chatKey(m) {
+  if (m.chat_type === "group") return m.recipient;
+  return m.sender === me ? m.recipient : m.sender;
+}
+function showMessage(m) {
+  const key = chatKey(m);
+  const log = logs[key] || (logs[key] = []);
+  const have = log.find(x => x.client_msg_id === m.client_msg_id);
+  if (have) { have.pending = false; have.seq_id = m.seq_id; }
+  else {
+    log.push({ client_msg_id: m.client_msg_id, sender: m.sender, body: m.body, seq_id: m.seq_id });
+    if (key !== current && m.sender !== me) unread[key] = (unread[key] || 0) + 1;
+    if (!chats.has(key)) loadChats();
+  }
+  renderList(); renderMsgs();
+}
+
+// ---------- sending ----------
+function send() {
+  const text = $("text").value;
+  if (!text.trim() || !current) return;
+  const c = chats.get(current);
+  const frame = { type: "CHAT", client_msg_id: newId(), sender: me, recipient: c.name,
+                  chat_type: c.isGroup ? "group" : "direct", body: text };
+  (logs[current] || (logs[current] = [])).push({ client_msg_id: frame.client_msg_id, sender: me, body: text, pending: true });
+  outbox.push(frame);
+  $("text").value = "";
+  renderMsgs(); flush();
+}
+async function flush() {
+  if (protocol === "A") {
+    if (!ws || ws.readyState !== 1) return;
+    for (const f of outbox)
+      if (!sentA.has(f.client_msg_id)) { sentA.add(f.client_msg_id); ws.send(JSON.stringify(f)); }
+    return;
+  }
+  if (flushing) return;
+  flushing = true;
+  try {
+    while (outbox.length) {
+      const frames = await csen(outbox[0]);
+      handle(frames[0]);
+    }
+  } catch (e) { /* network down: keep the outbox, retry on the next poll */ }
+  flushing = false;
+}
+
+// ---------- UI ----------
+async function loadChats() {
+  try {
+    const [us, gs] = await Promise.all([api("/users"), api("/groups")]);
+    us.forEach(n => chats.has(n) || chats.set(n, { name: n, isGroup: false }));
+    gs.forEach(n => chats.set(n, { name: n, isGroup: true }));
+    renderList();
+  } catch (e) {}
+}
+function renderList() {
+  const box = $("list"); box.innerHTML = "";
+  [...chats.values()].sort((a, b) => a.name.localeCompare(b.name)).forEach(c => {
+    const b = document.createElement("button");
+    if (c.name === current) b.className = "on";
+    const n = document.createElement("span"); n.textContent = c.name;
+    if (c.isGroup) { const t = document.createElement("span"); t.className = "tag"; t.textContent = " group"; n.append(t); }
+    b.append(n);
+    if (unread[c.name]) { const u = document.createElement("span"); u.className = "badge"; u.textContent = unread[c.name]; b.append(u); }
+    b.onclick = () => openChat(c.name);
+    box.append(b);
+  });
+}
+function openChat(name) {
+  current = name; unread[name] = 0;
+  $("title").textContent = name;
+  $("bAdd").hidden = !chats.get(name).isGroup;
+  $("app").classList.add("open");
+  renderList(); renderMsgs();
+}
+function renderMsgs() {
+  const box = $("msgs");
+  if (!current) return;
+  box.innerHTML = "";
+  const group = chats.get(current)?.isGroup;
+  (logs[current] || []).forEach(m => {
+    const d = document.createElement("div");
+    d.className = "m" + (m.sender === me ? " me" : "") + (m.pending ? " pend" : "");
+    if (group && m.sender !== me) { const s = document.createElement("small"); s.textContent = m.sender; d.append(s); }
+    d.append(document.createTextNode(m.body));              // textContent only: no HTML injection
+    if (m.failed) { const f = document.createElement("div"); f.className = "f"; f.textContent = "Not sent: " + m.failed; d.append(f); }
+    box.append(d);
+  });
+  box.scrollTop = box.scrollHeight;
+}
+
+// ---------- login ----------
+async function auth(register) {
+  const username = $("u").value, password = $("p").value;
+  try {
+    if (register) await api("/register", "POST", { username, password });
+    const d = await api("/login", "POST", { username, password });
+    token = d.token; me = d.username; protocol = $("proto").value; loggedIn = true;
+    $("login").hidden = true; $("app").hidden = false;
+    $("who").textContent = me + " (" + protocol + ")";
+    await loadChats();
+    if (protocol === "A") connectWS(); else pollLoop();
+    setInterval(loadChats, 5000);
+    setInterval(() => { if (protocol === "A" && Date.now() - lastRx > 8000) connectWS(); }, 1000);  // watchdog
+  } catch (e) { $("err").textContent = e.message; }
+}
+$("bLogin").onclick = () => auth(false);
+$("bReg").onclick = () => auth(true);
+$("bSend").onclick = send;
+$("text").addEventListener("keydown", e => { if (e.key === "Enter") send(); });
+$("back").onclick = () => $("app").classList.remove("open");
+$("bOut").onclick = () => location.reload();
+$("bGroup").onclick = async () => {
+  const name = prompt("Group name");
+  if (name) try { await api("/groups", "POST", { name }); await loadChats(); openChat(name.trim()); } catch (e) { alert(e.message); }
+};
+$("bAdd").onclick = async () => {
+  const u = prompt("Username to add");
+  if (u) try { await api(`/groups/${encodeURIComponent(current)}/members`, "POST", { username: u }); } catch (e) { alert(e.message); }
+};
+window.addEventListener("online", () => protocol === "A" && connectWS());
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && protocol === "A" && loggedIn && Date.now() - lastRx > 4000) connectWS();
+});
+</script>
+</body>
+</html>

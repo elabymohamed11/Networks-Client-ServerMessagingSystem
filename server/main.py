@@ -126,14 +126,28 @@ DASHBOARD = Path(__file__).resolve().parent.parent / "client" / "dashboard.html"
 def dashboard():
     return FileResponse(DASHBOARD)
 
+CLIENT = Path(__file__).resolve().parent.parent / "client" / "index.html"
+
+@app.get("/")
+def index():
+    return FileResponse(CLIENT)
 
 @app.get("/metrics")
 def get_metrics():
     return metrics.snapshot(active_connections=manager.count())
 
+@app.get("/users")
+def users(user: str = Depends(get_user)):
+    return [u for u in storage.list_users() if u != user]
+
+@app.get("/groups")
+def my_groups(user: str = Depends(get_user)):
+    return storage.groups_of(user)
+
 @app.post("/csen")
 async def csen_endpoint(request: Request, user: str = Depends(get_user)):
     """Protocol B: the request body is one CSEN/1.0 frame (CHAT or SYNC)."""
+    manager.touch_poll(user)
     def reply(data, status=200):
         metrics.record_out(len(data))
         return Response(data, status_code=status, media_type="application/octet-stream")
