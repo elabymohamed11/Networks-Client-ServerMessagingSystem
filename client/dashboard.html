@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CSEN server dashboard</title>
+<style>
+:root { color-scheme: light; --bg:#eef2f6; --panel:#fff; --ink:#16263a; --soft:#566579; --line:#cfd8e3; --in:#0b7285; --out:#b35c00; --bad:#b42318; }
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme: dark; --bg:#101c2c; --panel:#172639; --ink:#e8eef5; --soft:#9fb0c4; --line:#2c4058; --in:#4cc9dc; --out:#ffad4d; --bad:#ff8a80; }
+}
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 "Segoe UI", system-ui, sans-serif; font-variant-numeric:tabular-nums; }
+main { max-width:860px; margin:0 auto; padding:24px 16px; }
+h1 { font-size:1.5rem; margin:0; }
+h2 { font-size:1rem; margin:0 0 8px; }
+#status { color:var(--soft); margin:4px 0 20px; }
+#status.down { color:var(--bad); font-weight:600; }
+section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; }
+svg { display:block; width:100%; height:200px; border-bottom:1px solid var(--line); }
+polyline { fill:none; stroke-width:2; vector-effect:non-scaling-stroke; }
+.legend { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; margin-top:8px; color:var(--soft); }
+.in { color:var(--in); } .out { color:var(--out); }
+dl { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:16px; margin:0; }
+dt { color:var(--soft); } dd { margin:0; font-size:1.75rem; font-weight:600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>CSEN server dashboard</h1>
+  <p id="status" role="status">Connecting…</p>
+  <section>
+    <h2>Traffic over the last 60 seconds</h2>
+    <svg viewBox="0 0 590 100" preserveAspectRatio="none" aria-label="Bytes per second in and out">
+      <polyline id="lineIn" stroke="var(--in)"/>
+      <polyline id="lineOut" stroke="var(--out)" stroke-dasharray="6 3"/>
+    </svg>
+    <div class="legend">
+      <span class="in">Received (solid): <b id="rateIn">0 B</b>/s</span>
+      <span class="out">Sent (dashed): <b id="rateOut">0 B</b>/s</span>
+      <span>Chart peak: <b id="peak">0 B</b>/s</span>
+    </div>
+  </section>
+  <section>
+    <dl>
+      <div><dt>Active connections</dt><dd id="conns">–</dd></div>
+      <div><dt>Messages accepted</dt><dd id="msgs">–</dd></div>
+      <div><dt>Total received</dt><dd id="totalIn">–</dd></div>
+      <div><dt>Total sent</dt><dd id="totalOut">–</dd></div>
+      <div><dt>Uptime</dt><dd id="up">–</dd></div>
+    </dl>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const history = Array.from({length: 60}, () => [0, 0]);
+let last = null;
+
+function size(n) {
+  if (n < 1024) return Math.round(n) + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1048576).toFixed(1) + " MB";
+}
+function duration(s) {
+  s = Math.floor(s);
+  return `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m ${s % 60}s`;
+}
+async function update() {
+  try {
+    const res = await fetch("/metrics", {cache: "no-store", signal: AbortSignal.timeout(3000)});
+    if (!res.ok) throw new Error(res.status);
+    const m = await res.json();
+    let rate = [0, 0];
+    const dt = last ? m.uptime_seconds - last.uptime_seconds : 0;
+    if (dt > 0) rate = [(m.bytes_in - last.bytes_in) / dt, (m.bytes_out - last.bytes_out) / dt];
+    last = m;
+    history.push(rate);
+    history.shift();
+    const peak = Math.max(1, ...history.flat());
+    ["lineIn", "lineOut"].forEach((id, k) =>
+      $(id).setAttribute("points", history.map((h, i) => `${i * 10},${98 - h[k] / peak * 94}`).join(" ")));
+    $("rateIn").textContent = size(rate[0]);
+    $("rateOut").textContent = size(rate[1]);
+    $("peak").textContent = size(Math.max(...history.flat()));
+    $("conns").textContent = m.active_connections;
+    $("msgs").textContent = m.total_messages;
+    $("totalIn").textContent = size(m.bytes_in);
+    $("totalOut").textContent = size(m.bytes_out);
+    $("up").textContent = duration(m.uptime_seconds);
+    $("status").textContent = "Live, updating every second";
+    $("status").className = "";
+  } catch {
+    $("status").textContent = "Can’t reach the server. Check that uvicorn is running; retrying…";
+    $("status").className = "down";
+  }
+  setTimeout(update, 1000);
+}
+update();
+</script>
+</body>
+</html>
