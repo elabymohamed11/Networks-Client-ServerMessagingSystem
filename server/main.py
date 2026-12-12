@@ -147,14 +147,6 @@ CLIENT = Path(__file__).resolve().parent.parent / "client" / "index.html"
 @app.get("/")
 def index():
     return FileResponse(CLIENT)
-    
-@app.get("/app.js")
-def app_js():
-    return FileResponse(CLIENT.parent / "app.js")
-
-@app.get("/style.css")
-def style_css():
-    return FileResponse(CLIENT.parent / "style.css")
 
 @app.get("/metrics")
 def get_metrics():
