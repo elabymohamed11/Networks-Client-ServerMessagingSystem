@@ -4,6 +4,7 @@ ACK="ACK"
 PING="PING"
 PONG="PONG"
 ERROR="ERROR"
+DELETE="DELETE"
 
 CHAT_TYPES=("direct","group")
 
@@ -13,6 +14,7 @@ ACK_REQUIRED=("client_msg_id","seq_id")
 PING_REQUIRED=("ts",)
 PONG_REQUIRED=("ts",)
 ERROR_REQUIRED=("code",)
+DELETE_REQUIRED=("client_msg_id",)
 
 REQUIRED={
     CHAT:CHAT_REQUIRED,
@@ -21,6 +23,7 @@ REQUIRED={
     PING:PING_REQUIRED,
     PONG:PONG_REQUIRED,
     ERROR:ERROR_REQUIRED,
+    DELETE:DELETE_REQUIRED,
 }
 NUMERIC_FIELDS ={"seq_id":int,"since_seq":int,"ts":float}
 def validate(msg:dict)->None:

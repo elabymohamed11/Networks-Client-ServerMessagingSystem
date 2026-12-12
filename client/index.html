@@ -37,6 +37,8 @@ input,select,textarea{background:var(--panel);border:1px solid var(--line);borde
 .m.pend{opacity:.55}
 .m small{display:block;color:var(--soft)}
 .m .f{color:var(--bad);font-size:.8rem}
+.m.del{font-style:italic;color:var(--soft)}
+.m .x{display:block;margin-top:4px;padding:2px 8px;font-size:.75rem}
 #send{display:flex;gap:8px;padding:10px;border-top:1px solid var(--line);background:var(--panel)}
 #empty{margin:auto;color:var(--soft)}
 #back{display:none}
@@ -185,6 +187,7 @@ function handle(f) {
   if (f.type === "CHAT") { if (f.seq_id > lastSeq) lastSeq = f.seq_id; showMessage(f); }
   else if (f.type === "ACK") settle(f.client_msg_id, null);
   else if (f.type === "ERROR" && f.client_msg_id) settle(f.client_msg_id, f.code);
+  else if (f.type === "DELETE") { if (f.seq_id > lastSeq) lastSeq = f.seq_id; applyDelete(f.client_msg_id); }
   else if (f.type === "PING" && ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "PONG", ts: f.ts }));
 }
 function settle(id, err) {
@@ -195,6 +198,26 @@ function settle(id, err) {
     if (e) { e.pending = false; if (err) e.failed = err; }
   }
   renderMsgs();
+}
+function applyDelete(id) {
+  for (const k in logs) {
+    const e = logs[k].find(x => x.client_msg_id === id);
+    if (e) { e.deleted = true; e.body = ""; }
+  }
+  renderMsgs();
+}
+async function delMsg(id) {
+  if (!confirm("Delete this message for everyone?")) return;
+  if (protocol === "A") {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "DELETE", client_msg_id: id }));
+    else alert("You are offline");
+  } else {
+    try {
+      const fr = await csen({ type: "DELETE", client_msg_id: id });
+      if (fr[0] && fr[0].type === "ACK") applyDelete(id);
+      else alert("Could not delete: " + (fr[0] ? fr[0].code : "error"));
+    } catch (e) { alert("You are offline"); }
+  }
 }
 function chatKey(m) {
   if (m.chat_type === "group") return m.recipient;
@@ -279,10 +302,16 @@ function renderMsgs() {
   const group = chats.get(current)?.isGroup;
   (logs[current] || []).forEach(m => {
     const d = document.createElement("div");
-    d.className = "m" + (m.sender === me ? " me" : "") + (m.pending ? " pend" : "");
-    if (group && m.sender !== me) { const s = document.createElement("small"); s.textContent = m.sender; d.append(s); }
-    d.append(document.createTextNode(m.body));              // textContent only: no HTML injection
+    d.className = "m" + (m.sender === me ? " me" : "") + (m.pending ? " pend" : "") + (m.deleted ? " del" : "");
+    if (group && m.sender !== me && !m.deleted) { const s = document.createElement("small"); s.textContent = m.sender; d.append(s); }
+    d.append(document.createTextNode(m.deleted ? "This message was deleted" : m.body));
     if (m.failed) { const f = document.createElement("div"); f.className = "f"; f.textContent = "Not sent: " + m.failed; d.append(f); }
+    if (m.sender === me && !m.pending && !m.failed && !m.deleted) {
+      const x = document.createElement("button");
+      x.className = "ghost x"; x.textContent = "Delete";
+      x.onclick = () => delMsg(m.client_msg_id);
+      d.append(x);
+    }
     box.append(d);
   });
   box.scrollTop = box.scrollHeight;

@@ -48,7 +48,7 @@ async def handle_chat(user, frame):
     """Check, save and deliver one CHAT. Returns the ACK or ERROR to send back. Used by both protocols."""
     cid, to, body = frame["client_msg_id"], frame["recipient"], frame["body"]
     chat_type = frame["chat_type"]
-    if not isinstance(cid, str) or not cid or len(cid) > 64 or "\n" in cid:
+    if not isinstance(cid, str) or not cid or len(cid) > 64 or "\n" in cid or cid.startswith("del:"):
         return error_msg("bad_client_msg_id")
     if not body.strip():
         return error_msg("bad_body", cid)
@@ -67,6 +67,20 @@ async def handle_chat(user, frame):
         metrics.record_message()
     return {"type": base.ACK, "client_msg_id": cid, "seq_id": row["seq"]}
 
+async def handle_delete(user, frame):
+    """Delete one of the user's own messages for everyone. Returns ACK or ERROR."""
+    cid = frame["client_msg_id"]
+    try:
+        ev, is_new, err = storage.delete_message(cid, user)
+        if err:
+            return error_msg(err)
+        if is_new:
+            sent = await manager.send_to(storage.who_gets(ev), storage.row_to_msg(ev))
+            metrics.record_out(sent)
+        return {"type": base.ACK, "client_msg_id": cid, "seq_id": ev["seq"]}
+    except Exception as e:
+        print("delete error:", e)
+        return error_msg("server_error")
 
 class Credentials(BaseModel):
     username: str
@@ -163,9 +177,12 @@ async def csen_endpoint(request: Request, user: str = Depends(get_user)):
     except ValueError:
         return reply(http_protocol_b.encode(error_msg("bad_frame")), 400)
 
-    if frame["type"] == base.SYNC:   # missed messages, as frames back to back
+    if frame["type"] == base.SYNC: 
         missed = storage.messages_since(user, frame["since_seq"])
         return reply(b"".join(http_protocol_b.encode(m) for m in missed))
+    if frame["type"] == base.DELETE:
+        result = await handle_delete(user, frame)
+        return reply(http_protocol_b.encode(result), 400 if result["type"] == base.ERROR else 200)
     if frame["type"] != base.CHAT:
         return reply(http_protocol_b.encode(error_msg("unknown_type")), 400)
 
@@ -210,6 +227,9 @@ async def ws_endpoint(ws: WebSocket, token: str = "", since: int = 0):
                 continue
             if kind == base.SYNC:
                 await replay(ws, user, frame["since_seq"])
+                continue
+            if kind == base.DELETE:
+                await ws.send_text(ws_json.encode(await handle_delete(user, frame)))
                 continue
             if kind != base.CHAT:
                 await ws.send_text(error_frame("unknown_type"))
