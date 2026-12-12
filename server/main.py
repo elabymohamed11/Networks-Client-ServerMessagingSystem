@@ -1,10 +1,10 @@
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from protocols import base, ws_json
+from protocols import base, http_protocol_b, ws_json
 from server import database as storage
 from server.connection_manager import ConnectionManager
 from server.metrics import Metrics
@@ -31,11 +31,37 @@ def get_user(authorization: str = Header(None)):
     return user
 
 
-def error_frame(code, cid=None):
+def error_msg(code, cid=None):
     msg = {"type": base.ERROR, "code": code}
     if cid is not None:
         msg["client_msg_id"] = cid
-    return ws_json.encode(msg)
+    return msg
+
+
+def error_frame(code, cid=None):
+    return ws_json.encode(error_msg(code, cid))
+
+
+async def handle_chat(user, frame):
+    """Check, save and deliver one CHAT. Returns the ACK or ERROR to send back. Used by both protocols."""
+    cid, to, body = frame["client_msg_id"], frame["recipient"], frame["body"]
+    chat_type = frame["chat_type"]
+    if not isinstance(cid, str) or not cid or len(cid) > 64:
+        return error_msg("bad_client_msg_id")
+    if not body.strip():
+        return error_msg("bad_body", cid)
+    if not isinstance(to, str):
+        return error_msg("bad_recipient", cid)
+    if chat_type == "direct" and not storage.user_exists(to):
+        return error_msg("unknown_user", cid)
+    if chat_type == "group" and not storage.is_member(to, user):
+        return error_msg("not_a_member", cid)
+    row, is_new = storage.save_message(cid, user, to, chat_type == "group", body)
+    if is_new:
+        sent = await manager.send_to(storage.who_gets(row), storage.row_to_msg(row))
+        metrics.record_out(sent)
+    metrics.record_message()
+    return {"type": base.ACK, "client_msg_id": cid, "seq_id": row["seq"]}
 
 
 class Credentials(BaseModel):
@@ -95,6 +121,33 @@ def add_member(group: str, m: MemberIn, user: str = Depends(get_user)):
 def get_metrics():
     return metrics.snapshot(active_connections=manager.count())
 
+@app.post("/csen")
+async def csen_endpoint(request: Request, user: str = Depends(get_user)):
+    """Protocol B: the request body is one CSEN/1.0 frame (CHAT or SYNC)."""
+    def reply(data, status=200):
+        metrics.record_out(len(data))
+        return Response(data, status_code=status, media_type="application/octet-stream")
+
+    raw = await request.body()
+    metrics.record_in(len(raw))
+    try:
+        frame, leftover = http_protocol_b.decode(raw)
+        if leftover:
+            raise ValueError("only one frame per request")
+    except ValueError:
+        return reply(http_protocol_b.encode(error_msg("bad_frame")), 400)
+
+    if frame["type"] == base.SYNC:   # missed messages, as frames back to back
+        missed = storage.messages_since(user, frame["since_seq"])
+        return reply(b"".join(http_protocol_b.encode(m) for m in missed))
+    if frame["type"] != base.CHAT:
+        return reply(http_protocol_b.encode(error_msg("unknown_type")), 400)
+
+    result = await handle_chat(user, frame)
+    status = 400 if result["type"] == base.ERROR else 200
+    return reply(http_protocol_b.encode(result), status)
+
+
 async def replay(ws, user, since):
     """Send every message this user missed (seq_id > since)."""
     for m in storage.messages_since(user, since):
@@ -130,30 +183,7 @@ async def ws_endpoint(ws: WebSocket, token: str = "", since: int = 0):
             if kind != base.CHAT:
                 await ws.send_text(error_frame("unknown_type"))
                 continue
-            cid, to, body = frame["client_msg_id"], frame["recipient"], frame["body"]
-            chat_type = frame["chat_type"]
-            if not isinstance(cid, str) or not cid or len(cid) > 64:
-                await ws.send_text(error_frame("bad_client_msg_id"))
-                continue
-            if not body.strip():
-                await ws.send_text(error_frame("bad_body", cid))
-                continue
-            if not isinstance(to, str):
-                await ws.send_text(error_frame("bad_recipient", cid))
-                continue
-            if chat_type == "direct" and not storage.user_exists(to):
-                await ws.send_text(error_frame("unknown_user", cid))
-                continue
-            if chat_type == "group" and not storage.is_member(to, user):
-                await ws.send_text(error_frame("not_a_member", cid))
-                continue
-            row, is_new = storage.save_message(cid, user, to, chat_type=="group", body)
-            if is_new:
-                sent = await manager.send_to(storage.who_gets(row), storage.row_to_msg(row))
-                metrics.record_out(sent)
-            ack = ws_json.encode({"type": base.ACK, "client_msg_id": cid, "seq_id": row["seq"]})
-            await ws.send_text(ack)
-            metrics.record_message()
+            await ws.send_text(ws_json.encode(await handle_chat(user, frame)))
     except WebSocketDisconnect:
         pass
     except Exception as e:
