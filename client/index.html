@@ -5,15 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CSEN chat</title>
 <style>
+[hidden]{display:none!important}
+#text{resize:none}
 :root{--bg:#f3f5f8;--panel:#fff;--ink:#17202e;--soft:#6a7585;--line:#d5dbe4;--accent:#0b6e8a;--me:#d6eef5;--them:#eceff3;--bad:#b42318}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1824;--panel:#172334;--ink:#e8eef5;--soft:#93a3b8;--line:#2b3d55;--accent:#4cc3df;--me:#1d4a5a;--them:#22324a;--bad:#ff8a80}}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,"Segoe UI",sans-serif}
-button,input,select{font:inherit;color:inherit}
+button,input,select,textarea{font:inherit;color:inherit}
 button{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer}
 button.ghost{background:none;color:var(--accent);border:1px solid var(--line)}
-input,select{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:9px;width:100%}
+input,select,textarea{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:9px;width:100%}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 #login{max-width:340px;margin:12vh auto;padding:0 16px;display:grid;gap:10px}
 #login h1{margin:0 0 4px;font-size:1.5rem}
@@ -73,7 +75,7 @@ input,select{background:var(--panel);border:1px solid var(--line);border-radius:
     </header>
     <div id="msgs"><p id="empty">Choose a chat on the left.</p></div>
     <div id="send">
-      <input id="text" placeholder="Message" autocomplete="off">
+      <textarea id="text" rows="2" placeholder="Message" autocomplete="off"></textarea>
       <button id="bSend">Send</button>
     </div>
   </div>
@@ -304,7 +306,9 @@ async function auth(register) {
 $("bLogin").onclick = () => auth(false);
 $("bReg").onclick = () => auth(true);
 $("bSend").onclick = send;
-$("text").addEventListener("keydown", e => { if (e.key === "Enter") send(); });
+$("text").addEventListener("keydown", e => {
+if (e.key === "Enter" && !e.shiftKey && matchMedia("(pointer:fine)").matches) { e.preventDefault(); send(); }
+});
 $("back").onclick = () => $("app").classList.remove("open");
 $("bOut").onclick = () => location.reload();
 $("bGroup").onclick = async () => {
