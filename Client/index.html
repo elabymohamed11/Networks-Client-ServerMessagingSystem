@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+  <title>CSEN 503 Real-Time Chat</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- LOGIN / REGISTER SCREEN -->
+  <div id="auth-screen" class="auth-container">
+    <div class="auth-card">
+      <h1>CSEN 503 Chat</h1>
+      <p class="subtitle">Real-Time Client-Server Messaging</p>
+
+      <div class="tab-row">
+        <button id="tab-login" class="tab-btn active" type="button">Log In</button>
+        <button id="tab-register" class="tab-btn" type="button">Register</button>
+      </div>
+
+      <form id="auth-form">
+        <label for="username-input">Username</label>
+        <input id="username-input" type="text" placeholder="e.g. alice" required autocomplete="username">
+
+        <label for="password-input">Password</label>
+        <input id="password-input" type="password" placeholder="Enter password" required autocomplete="current-password">
+
+        <button id="auth-submit-btn" type="submit" class="primary-btn">Log In</button>
+        <p id="auth-error" class="error-text" hidden></p>
+      </form>
+    </div>
+  </div>
+
+  <!-- MAIN CHAT SCREEN -->
+  <div id="chat-screen" class="app-layout" hidden>
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="toggle-sidebar-btn" class="icon-btn" type="button" title="Chats">&#9776;</button>
+        <div>
+          <strong id="me-label">User</strong>
+          <span id="status-badge" class="status-badge offline">Disconnected</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <label for="protocol-select" class="sr-only">Protocol</label>
+        <select id="protocol-select" class="protocol-select" title="Switch Application-Layer Protocol">
+          <option value="WS-JSON">Protocol A: WS-JSON</option>
+          <option value="HTTP-CUSTOM">Protocol B: HTTP-CUSTOM (CSEN/1.0)</option>
+        </select>
+        <button id="logout-btn" class="secondary-btn" type="button">Log Out</button>
+      </div>
+    </header>
+
+    <div class="main-body">
+      <!-- SIDEBAR: 1-TO-1 USERS & GROUPS -->
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-section">
+          <div class="section-head">
+            <span>Direct Chats</span>
+            <button id="refresh-users-btn" class="small-btn" type="button">Refresh</button>
+          </div>
+          <ul id="users-list" class="chat-list"></ul>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-head">
+            <span>Group Chats</span>
+            <button id="open-group-modal-btn" class="small-btn" type="button">+ New</button>
+          </div>
+          <ul id="groups-list" class="chat-list"></ul>
+        </div>
+      </aside>
+
+      <!-- ACTIVE CHAT WINDOW -->
+      <section class="chat-pane">
+        <div id="chat-header" class="chat-header">
+          Select a user or group to start chatting
+        </div>
+
+        <div id="messages-box" class="messages-box">
+          <div class="empty-state">Choose a conversation from the left menu.</div>
+        </div>
+
+        <form id="message-form" class="composer" hidden>
+          <textarea
+            id="message-input"
+            rows="2"
+            placeholder="Type a message (Enter to send, Shift+Enter for new line)..."
+            required
+          ></textarea>
+          <button id="send-btn" type="submit" class="primary-btn">Send</button>
+        </form>
+      </section>
+    </div>
+  </div>
+
+  <!-- CREATE GROUP MODAL -->
+  <div id="group-modal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <h2>Create Group Chat</h2>
+      <form id="group-form">
+        <label for="group-name-input">Group Name</label>
+        <input id="group-name-input" type="text" placeholder="e.g. Networks Team" required>
+
+        <label>Select Members (you are included automatically)</label>
+        <div id="group-members-checkboxes" class="checkbox-list"></div>
+
+        <p id="group-error" class="error-text" hidden></p>
+
+        <div class="modal-actions">
+          <button id="cancel-group-btn" type="button" class="secondary-btn">Cancel</button>
+          <button type="submit" class="primary-btn">Create Group</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
