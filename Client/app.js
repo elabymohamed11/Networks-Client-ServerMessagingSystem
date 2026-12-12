@@ -169,11 +169,28 @@ function settle(id, error) {                 // the server answered one of our m
 
 function handle(f) {
   if (f.type === "CHAT") ingestMessage(f);
+  else if (f.type === "DELETE") removeMessage(f);
   else if (f.type === "ACK") settle(f.client_msg_id);
   else if (f.type === "ERROR" && f.client_msg_id) settle(f.client_msg_id, f.code);
   else if (f.type === "PING" && state.ws?.readyState === WebSocket.OPEN)
     state.ws.send(JSON.stringify({ type: "PONG", ts: f.ts }));
 }
+function removeMessage(ev) {               // someone deleted a message for everyone
+  if (Number(ev.seq_id) > state.lastSeqId) state.lastSeqId = Number(ev.seq_id);
+  for (const key in state.messagesByChat)
+    state.messagesByChat[key] = state.messagesByChat[key].filter((m) => m.client_msg_id !== ev.client_msg_id);
+  renderMessages();
+}
+
+function deleteMessage(id) {
+  if (!confirm("Delete for everyone?")) return;
+  const frame = { type: "DELETE", client_msg_id: id };
+  const offline = () => alert("You are offline. Try again when connected.");
+  if (state.protocol !== "WS-JSON") csen(frame).catch(offline);
+  else if (state.ws?.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(frame));
+  else offline();
+}
+
 // -------------------- RENDERING UI --------------------
 function renderSidebar() {
   usersList.innerHTML = "";
@@ -277,6 +294,8 @@ function appendMessageBubble(msg) {
   // textContent guarantees exact special characters (\n, \t, quotes, Arabic, |, \)
   bodyDiv.textContent = msg.body;
 
+  if (msg.sender === state.username && !msg.pending && !msg.failed)
+    bubble.onclick = () => deleteMessage(msg.client_msg_id);
   bubble.appendChild(meta);
   bubble.appendChild(bodyDiv);
   messagesBox.appendChild(bubble);
@@ -413,29 +432,11 @@ authForm.addEventListener("submit", async (e) => {
 });
 
 protocolSelect.addEventListener("change", () => {
-  const prev = state.protocol;
   state.protocol = protocolSelect.value;
-  if (prev === "HTTP-CUSTOM") {
-    fetch(`/api/custom/disconnect?session_id=${encodeURIComponent(state.sessionId)}`, {
-      method: "POST",
-    }).catch(() => {});
-  }
   startActiveTransport();
 });
 
-logoutBtn.addEventListener("click", () => {
-  if (state.protocol === "HTTP-CUSTOM") {
-    fetch(`/api/custom/disconnect?session_id=${encodeURIComponent(state.sessionId)}`, {
-      method: "POST",
-    }).catch(() => {});
-  }
-  stopTransports();
-  state.token = null;
-  state.username = null;
-  chatScreen.hidden = true;
-  authScreen.hidden = false;
-  passwordInput.value = "";
-});
+logoutBtn.addEventListener("click", () => location.reload());   // clears the old user's chats
 
 toggleSidebarBtn.addEventListener("click", () => {
   sidebar.classList.toggle("open");
@@ -452,7 +453,7 @@ messageForm.addEventListener("submit", async (e) => {
 });
 
 messageInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) {
+  if (e.key === "Enter" && !e.shiftKey && matchMedia("(pointer:fine)").matches) {
     e.preventDefault();
     messageForm.requestSubmit();
   }
@@ -488,26 +489,15 @@ groupForm.addEventListener("submit", async (e) => {
   ).map((el) => el.value);
 
   try {
-    const resp = await fetch("/api/groups", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        token: state.token,
-        name: groupNameInput.value.trim(),
-        members: selected,
-      }),
-    });
-    const data = await resp.json();
-    if (!resp.ok || !data.ok) {
-      groupError.textContent = data.error || "Could not create group.";
-      groupError.hidden = false;
-      return;
-    }
+    const name = groupNameInput.value.trim();
+    await api("/groups", "POST", { name });
+    for (const username of selected)
+      await api(`/groups/${encodeURIComponent(name)}/members`, "POST", { username });
     groupNameInput.value = "";
     groupModal.hidden = true;
     await refreshUsersAndGroups();
-  } catch (_) {
-    groupError.textContent = "Server error.";
+  } catch (e) {
+    groupError.textContent = e.message;
     groupError.hidden = false;
   }
 });
