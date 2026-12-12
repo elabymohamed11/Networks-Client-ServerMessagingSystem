@@ -1,20 +1,23 @@
 const state = {
-  authMode: "login", // 'login' or 'register'
+  authMode: "login", // "login" or "register"
   username: null,
   token: null,
-  protocol: "WS-JSON", // 'WS-JSON' or 'HTTP-CUSTOM'
-  sessionId: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+  protocol: "WS-JSON", // "WS-JSON" (Protocol A) or "HTTP-CUSTOM" (Protocol B)
   users: [],
-  groups: [],
-  activeChat: null, // { type: 'direct', id: 'bob' } or { type: 'group', id: 1, name: '...' }
-  messagesByChat: {}, // key -> array of message objects
-  unreadByChat: {},   // key -> count
+  groups: [], // [{ name: "team", members: ["alice", "bob"] }]
+  activeChat: null, // { type: "direct" | "group", id: "<username or group name>", title: "..." }
+  messagesByChat: {}, // key -> array of message objects sorted by seq_id
+  unreadByChat: {}, // key -> count
   seenClientMsgIds: new Set(),
   lastSeqId: 0,
   ws: null,
   wsReconnectTimer: null,
+  wsWatchdogTimer: null,
+  wsLastActivity: 0,
   pollAbort: null,
+  pollTimer: null,
   pollingActive: false,
+  rosterTimer: null,
 };
 
 // -------------------- DOM ELEMENTS --------------------
@@ -50,15 +53,22 @@ const groupNameInput = document.getElementById("group-name-input");
 const groupMembersCheckboxes = document.getElementById("group-members-checkboxes");
 const groupError = document.getElementById("group-error");
 
-// -------------------- HELPER: UNIQUE IDs & CHAT KEYS --------------------
+// -------------------- HELPERS --------------------
 function makeMsgId() {
   if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+function authHeaders(extra = {}) {
+  return {
+    Authorization: `Bearer ${state.token}`,
+    ...extra,
+  };
+}
+
 function getChatKeyForMessage(msg) {
   if (msg.chat_type === "group") {
-    return `group:${msg.group_id}`;
+    return `group:${msg.recipient}`;
   }
   const peer = msg.sender === state.username ? msg.recipient : msg.sender;
   return `direct:${peer}`;
@@ -73,18 +83,28 @@ function setStatus(online, label) {
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8");
 
-function encodeCsenFrame(fields, bodyStr) {
-  const bodyBytes = utf8Encoder.encode(bodyStr);
+/**
+ * Encode one CSEN/1.0 frame matching protocols/http_protocol_b.py:
+ *   CSEN/1.0\n
+ *   KEY:value\n
+ *   BODY-LEN:<utf8 byte length>\n
+ *   \n
+ *   <raw utf-8 body bytes>
+ */
+function encodeCsenFrame(msg) {
+  const bodyBytes = utf8Encoder.encode(msg.body || "");
   const lines = ["CSEN/1.0"];
-  for (const [k, v] of Object.entries(fields)) {
-    const clean = v === null || v === undefined ? "" : String(v).replace(/[\r\n]/g, "");
-    lines.push(`${k}: ${clean}`);
+  for (const [k, v] of Object.entries(msg)) {
+    if (k === "body" || v === null || v === undefined) continue;
+    const headerName = k.toUpperCase().replace(/_/g, "-");
+    const cleanVal = String(v).replace(/[\r\n]/g, "");
+    lines.push(`${headerName}:${cleanVal}`);
   }
-  lines.push(`BODY-LEN: ${bodyBytes.length}`);
-  const headerBytes = utf8Encoder.encode(lines.join("\n") + "\n\n");
-  const combined = new Uint8Array(headerBytes.length + bodyBytes.length);
-  combined.set(headerBytes, 0);
-  combined.set(bodyBytes, headerBytes.length);
+  lines.push(`BODY-LEN:${bodyBytes.length}`);
+  const headBytes = utf8Encoder.encode(lines.join("\n") + "\n\n");
+  const combined = new Uint8Array(headBytes.length + bodyBytes.length);
+  combined.set(headBytes, 0);
+  combined.set(bodyBytes, headBytes.length);
   return combined;
 }
 
@@ -95,54 +115,61 @@ function findDoubleNewline(bytes, start) {
   return -1;
 }
 
-function decodeCsenBatch(arrayBuffer) {
+/**
+ * Decode 0 or more concatenated CSEN/1.0 frames from an ArrayBuffer.
+ */
+function decodeCsenFrames(arrayBuffer) {
   const raw = new Uint8Array(arrayBuffer);
-  const sep = findDoubleNewline(raw, 0);
-  if (sep === -1) return [];
-  const topLines = utf8Decoder.decode(raw.slice(0, sep)).split("\n");
-  let count = 0;
-  for (const line of topLines.slice(1)) {
-    if (line.toUpperCase().startsWith("COUNT:")) {
-      count = parseInt(line.split(":")[1].trim(), 10) || 0;
-    }
-  }
+  const frames = [];
+  let offset = 0;
 
-  let offset = sep + 2;
-  const messages = [];
-  for (let i = 0; i < count; i++) {
-    while (offset < raw.length && raw[offset] === 10) offset++;
-    const fSep = findDoubleNewline(raw, offset);
-    if (fSep === -1) break;
-    const hLines = utf8Decoder.decode(raw.slice(offset, fSep)).split("\n");
-    const headers = {};
-    for (const line of hLines.slice(1)) {
+  while (offset < raw.length) {
+    const sep = findDoubleNewline(raw, offset);
+    if (sep === -1) break;
+    const headText = utf8Decoder.decode(raw.slice(offset, sep));
+    const lines = headText.split("\n");
+    if (lines[0] !== "CSEN/1.0") break;
+
+    const msg = {};
+    for (const line of lines.slice(1)) {
       const idx = line.indexOf(":");
-      if (idx !== -1) {
-        headers[line.slice(0, idx).trim().toUpperCase()] = line.slice(idx + 1).trim();
-      }
+      if (idx === -1) continue;
+      const key = line.slice(0, idx).toLowerCase().replace(/-/g, "_");
+      msg[key] = line.slice(idx + 1);
     }
-    const bodyLen = parseInt(headers["BODY-LEN"] || "0", 10);
-    const bodyStart = fSep + 2;
-    const bodyEnd = bodyStart + bodyLen;
-    const body = utf8Decoder.decode(raw.slice(bodyStart, bodyEnd));
-    offset = bodyEnd;
 
-    messages.push({
-      seq_id: parseInt(headers["SEQ-ID"], 10),
-      client_msg_id: headers["CLIENT-MSG-ID"],
-      sender: headers["SENDER"],
-      recipient: headers["RECIPIENT"] || null,
-      group_id: headers["GROUP-ID"] ? parseInt(headers["GROUP-ID"], 10) : null,
-      chat_type: headers["CHAT-TYPE"] || "direct",
-      protocol: headers["PROTOCOL"] || "HTTP-CUSTOM",
-      created_at: parseFloat(headers["CREATED-AT"] || "0"),
-      body,
-    });
+    const bodyLen = parseInt(msg.body_len || "0", 10);
+    delete msg.body_len;
+    const bodyStart = sep + 2;
+    const bodyEnd = bodyStart + bodyLen;
+    if (Number.isNaN(bodyLen) || bodyLen < 0 || bodyEnd > raw.length) break;
+
+    if (msg.type === "CHAT") {
+      msg.body = utf8Decoder.decode(raw.slice(bodyStart, bodyEnd));
+    }
+    if (msg.seq_id !== undefined) msg.seq_id = parseInt(msg.seq_id, 10);
+    if (msg.since_seq !== undefined) msg.since_seq = parseInt(msg.since_seq, 10);
+    if (msg.ts !== undefined) msg.ts = parseFloat(msg.ts);
+
+    frames.push(msg);
+    offset = bodyEnd;
   }
-  return messages;
+  return frames;
 }
 
 // -------------------- INGESTING MESSAGES (ZERO DUPLICATES!) --------------------
+function handleIncomingFrame(frame) {
+  if (!frame || !frame.type) return;
+  if (frame.seq_id && frame.seq_id > state.lastSeqId) {
+    state.lastSeqId = frame.seq_id;
+  }
+  if (frame.type === "CHAT") {
+    ingestMessage(frame);
+  } else if (frame.type === "DELETE") {
+    applyDelete(frame);
+  }
+}
+
 function ingestMessage(msg) {
   if (!msg || !msg.client_msg_id) return;
   if (msg.seq_id && msg.seq_id > state.lastSeqId) {
@@ -153,19 +180,51 @@ function ingestMessage(msg) {
   }
   state.seenClientMsgIds.add(msg.client_msg_id);
 
+  // If this message came from a brand-new user or group, refresh the sidebar list
+  if (msg.chat_type === "group") {
+    if (!state.groups.some((g) => g.name === msg.recipient)) {
+      refreshUsersAndGroups();
+    }
+  } else {
+    const peer = msg.sender === state.username ? msg.recipient : msg.sender;
+    if (peer !== state.username && !state.users.includes(peer)) {
+      refreshUsersAndGroups();
+    }
+  }
+
   const key = getChatKeyForMessage(msg);
   if (!state.messagesByChat[key]) state.messagesByChat[key] = [];
-  state.messagesByChat[key].push(msg);
+  const list = state.messagesByChat[key];
+  list.push(msg);
+  list.sort((a, b) => (a.seq_id || 0) - (b.seq_id || 0));
 
   const activeKey = state.activeChat
     ? `${state.activeChat.type}:${state.activeChat.id}`
     : null;
 
   if (activeKey === key) {
-    appendMessageBubble(msg);
+    renderActiveMessages();
   } else {
     state.unreadByChat[key] = (state.unreadByChat[key] || 0) + 1;
     renderSidebar();
+  }
+}
+
+function applyDelete(ev) {
+  const targetId = ev.client_msg_id;
+  if (!targetId) return;
+  const key = getChatKeyForMessage(ev);
+  const list = state.messagesByChat[key];
+  if (!list) return;
+  const idx = list.findIndex((m) => m.client_msg_id === targetId);
+  if (idx !== -1) {
+    list.splice(idx, 1);
+    const activeKey = state.activeChat
+      ? `${state.activeChat.type}:${state.activeChat.id}`
+      : null;
+    if (activeKey === key) {
+      renderActiveMessages();
+    }
   }
 }
 
@@ -177,7 +236,11 @@ function renderSidebar() {
     const key = `direct:${u}`;
     const li = document.createElement("li");
     li.className = "chat-item";
-    if (state.activeChat && state.activeChat.type === "direct" && state.activeChat.id === u) {
+    if (
+      state.activeChat &&
+      state.activeChat.type === "direct" &&
+      state.activeChat.id === u
+    ) {
       li.classList.add("active");
     }
     const nameSpan = document.createElement("span");
@@ -198,13 +261,13 @@ function renderSidebar() {
 
   groupsList.innerHTML = "";
   for (const g of state.groups) {
-    const key = `group:${g.group_id}`;
+    const key = `group:${g.name}`;
     const li = document.createElement("li");
     li.className = "chat-item";
     if (
       state.activeChat &&
       state.activeChat.type === "group" &&
-      state.activeChat.id === g.group_id
+      state.activeChat.id === g.name
     ) {
       li.classList.add("active");
     }
@@ -220,8 +283,9 @@ function renderSidebar() {
       li.appendChild(pill);
     }
 
+    const memberStr = (g.members || []).join(", ");
     li.addEventListener("click", () =>
-      selectChat("group", g.group_id, `# ${g.name} (${g.members.join(", ")})`)
+      selectChat("group", g.name, `# ${g.name} (${memberStr})`)
     );
     groupsList.appendChild(li);
   }
@@ -235,7 +299,12 @@ function selectChat(type, id, title) {
   messageForm.hidden = false;
   sidebar.classList.remove("open");
   renderSidebar();
+  renderActiveMessages();
+}
 
+function renderActiveMessages() {
+  if (!state.activeChat) return;
+  const key = `${state.activeChat.type}:${state.activeChat.id}`;
   messagesBox.innerHTML = "";
   const list = state.messagesByChat[key] || [];
   if (list.length === 0) {
@@ -257,14 +326,14 @@ function appendMessageBubble(msg) {
 
   const meta = document.createElement("div");
   meta.className = "msg-meta";
-  const ts = msg.created_at
-    ? new Date(msg.created_at * 1000).toLocaleTimeString([], {
+  const ts = msg.ts
+    ? new Date(msg.ts * 1000).toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
         second: "2-digit",
       })
     : "";
-  meta.textContent = `${msg.sender} • ${ts} • ${msg.protocol}`;
+  meta.textContent = `${msg.sender} • ${ts}`;
 
   const bodyDiv = document.createElement("div");
   bodyDiv.className = "msg-body";
@@ -277,11 +346,15 @@ function appendMessageBubble(msg) {
   messagesBox.scrollTop = messagesBox.scrollHeight;
 }
 
-// -------------------- TRANSPORT CONTROLLER (SWITCH BETWEEN PROTOCOL A & B) --------------------
+// -------------------- TRANSPORT CONTROLLER (PROTOCOL A & B) --------------------
 function stopTransports() {
   if (state.wsReconnectTimer) {
     clearTimeout(state.wsReconnectTimer);
     state.wsReconnectTimer = null;
+  }
+  if (state.wsWatchdogTimer) {
+    clearInterval(state.wsWatchdogTimer);
+    state.wsWatchdogTimer = null;
   }
   if (state.ws) {
     state.ws.onclose = null;
@@ -292,6 +365,10 @@ function stopTransports() {
     state.ws = null;
   }
   state.pollingActive = false;
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
   if (state.pollAbort) {
     state.pollAbort.abort();
     state.pollAbort = null;
@@ -304,7 +381,7 @@ function startActiveTransport() {
   if (state.protocol === "WS-JSON") {
     connectWebSocket();
   } else {
-    startHttpLongPoll();
+    startHttpPoll();
   }
 }
 
@@ -317,39 +394,48 @@ function connectWebSocket() {
   )}&since=${state.lastSeqId}`;
   const ws = new WebSocket(url);
   state.ws = ws;
+  state.wsLastActivity = Date.now();
 
   ws.onopen = () => {
+    state.wsLastActivity = Date.now();
     setStatus(true, "Connected (WS-JSON)");
+    if (state.wsWatchdogTimer) clearInterval(state.wsWatchdogTimer);
+    state.wsWatchdogTimer = setInterval(() => {
+      if (state.ws !== ws) return;
+      if (ws.readyState === WebSocket.OPEN && Date.now() - state.wsLastActivity > 7000) {
+        // Server pings every 2s; >7s silence means the network dropped (e.g., airplane mode)
+        setStatus(false, "Reconnecting...");
+        try {
+          ws.close();
+        } catch (_) {}
+      }
+    }, 2000);
   };
 
   ws.onmessage = (evt) => {
+    state.wsLastActivity = Date.now();
     try {
       const data = JSON.parse(evt.data);
       if (data.type === "PING") {
-        ws.send(JSON.stringify({ type: "PONG" }));
-      } else if (data.type === "SYNC") {
-        if (data.users) state.users = data.users;
-        if (data.groups) state.groups = data.groups;
-        renderSidebar();
-        for (const m of data.messages || []) ingestMessage(m);
-      } else if (data.type === "CHAT") {
-        ingestMessage(data.message);
-      } else if (data.type === "USERS") {
-        state.users = data.users || [];
-        renderSidebar();
-      } else if (data.type === "GROUP_NEW" && data.group) {
-        if (!state.groups.some((g) => g.group_id === data.group.group_id)) {
-          state.groups.push(data.group);
-          renderSidebar();
+        ws.send(JSON.stringify({ type: "PONG", ts: data.ts ?? Date.now() / 1000 }));
+      } else if (data.type === "CHAT" || data.type === "DELETE") {
+        handleIncomingFrame(data);
+      } else if (data.type === "ACK") {
+        if (data.seq_id && data.seq_id > state.lastSeqId) {
+          state.lastSeqId = data.seq_id;
         }
       }
     } catch (_) {}
   };
 
   ws.onclose = () => {
+    if (state.wsWatchdogTimer) {
+      clearInterval(state.wsWatchdogTimer);
+      state.wsWatchdogTimer = null;
+    }
     setStatus(false, "Reconnecting...");
     if (state.token && state.protocol === "WS-JSON") {
-      state.wsReconnectTimer = setTimeout(connectWebSocket, 1500);
+      state.wsReconnectTimer = setTimeout(connectWebSocket, 1000);
     }
   };
 
@@ -360,43 +446,89 @@ function connectWebSocket() {
   };
 }
 
-// Protocol B: Custom CSEN/1.0 over HTTP Long-Polling
-async function startHttpLongPoll() {
+function handleSessionExpired() {
+  if (!state.token) return;
+  if (state.rosterTimer) {
+    clearInterval(state.rosterTimer);
+    state.rosterTimer = null;
+  }
+  stopTransports();
+  state.token = null;
+  state.username = null;
+  chatScreen.hidden = true;
+  authScreen.hidden = false;
+  passwordInput.value = "";
+  authError.textContent = "Session expired (database reset). Please log in again.";
+  authError.hidden = false;
+}
+
+// Protocol B: Custom CSEN/1.0 over HTTP POST /csen
+async function syncOnceHttp() {
+  if (!state.token || state.protocol !== "HTTP-CUSTOM") return;
+  const syncBytes = encodeCsenFrame({
+    type: "SYNC",
+    user: state.username,
+    since_seq: state.lastSeqId,
+  });
+  state.pollAbort = new AbortController();
+  const resp = await fetch("/csen", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/octet-stream" }),
+    body: syncBytes,
+    signal: state.pollAbort.signal,
+  });
+  if (resp.status === 401) {
+    handleSessionExpired();
+    return;
+  }
+  if (!resp.ok) throw new Error(`Poll failed: ${resp.status}`);
+  setStatus(true, "Connected (CSEN/1.0)");
+  const buf = await resp.arrayBuffer();
+  const frames = decodeCsenFrames(buf);
+  for (const f of frames) handleIncomingFrame(f);
+}
+
+async function startHttpPoll() {
   state.pollingActive = true;
   while (state.pollingActive && state.token && state.protocol === "HTTP-CUSTOM") {
     try {
-      state.pollAbort = new AbortController();
-      const url = `/api/custom/poll?token=${encodeURIComponent(
-        state.token
-      )}&session_id=${encodeURIComponent(state.sessionId)}&since=${state.lastSeqId}`;
-      const resp = await fetch(url, { signal: state.pollAbort.signal });
-      if (!resp.ok) throw new Error("Poll failed");
-      setStatus(true, "Connected (HTTP-CUSTOM)");
-      const buf = await resp.arrayBuffer();
-      const msgs = decodeCsenBatch(buf);
-      for (const m of msgs) ingestMessage(m);
-    } catch (err) {
+      await syncOnceHttp();
+      await new Promise((r) => {
+        state.pollTimer = setTimeout(r, 700);
+      });
+    } catch (_) {
       if (!state.pollingActive) break;
       setStatus(false, "Reconnecting...");
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => {
+        state.pollTimer = setTimeout(r, 1200);
+      });
     }
   }
 }
 
-// Refresh users & groups list
+// Refresh users & groups list from server
 async function refreshUsersAndGroups() {
   if (!state.token) return;
   try {
-    const resp = await fetch(`/api/state?token=${encodeURIComponent(state.token)}`);
-    if (!resp.ok) return;
-    const data = await resp.json();
-    state.users = data.users || [];
-    state.groups = data.groups || [];
+    const [uResp, gResp] = await Promise.all([
+      fetch("/users", { headers: authHeaders() }),
+      fetch("/groups", { headers: authHeaders() }),
+    ]);
+    if (uResp.status === 401 || gResp.status === 401) {
+      handleSessionExpired();
+      return;
+    }
+    if (uResp.ok) {
+      state.users = await uResp.json();
+    }
+    if (gResp.ok) {
+      state.groups = await gResp.json();
+    }
     renderSidebar();
   } catch (_) {}
 }
 
-// Instant reconnect trigger when phone turns off airplane mode!
+// Instant reconnect trigger when phone turns off airplane mode or returns to foreground
 window.addEventListener("online", () => {
   if (state.token) {
     refreshUsersAndGroups();
@@ -404,44 +536,52 @@ window.addEventListener("online", () => {
   }
 });
 
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && state.token) {
+    refreshUsersAndGroups();
+    if (
+      state.protocol === "WS-JSON" &&
+      (!state.ws || state.ws.readyState !== WebSocket.OPEN)
+    ) {
+      startActiveTransport();
+    }
+  }
+});
+
 // -------------------- SENDING MESSAGES --------------------
 async function sendChatMessage(bodyText) {
-  if (!state.activeChat || !bodyText.length) return;
+  if (!state.activeChat || !bodyText.trim()) return;
   const clientMsgId = makeMsgId();
-  const isGroup = state.activeChat.type === "group";
+  const frame = {
+    type: "CHAT",
+    client_msg_id: clientMsgId,
+    sender: state.username,
+    recipient: state.activeChat.id,
+    chat_type: state.activeChat.type,
+    body: bodyText,
+  };
 
   if (state.protocol === "WS-JSON") {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
       alert("You are currently offline. Please wait for reconnection.");
       return;
     }
-    state.ws.send(
-      JSON.stringify({
-        type: "CHAT",
-        client_msg_id: clientMsgId,
-        recipient: isGroup ? null : state.activeChat.id,
-        group_id: isGroup ? state.activeChat.id : null,
-        body: bodyText,
-      })
-    );
+    state.ws.send(JSON.stringify(frame));
   } else {
-    const frameBytes = encodeCsenFrame(
-      {
-        TYPE: "CHAT",
-        TOKEN: state.token,
-        "SESSION-ID": state.sessionId,
-        "CLIENT-MSG-ID": clientMsgId,
-        RECIPIENT: isGroup ? "" : state.activeChat.id,
-        "GROUP-ID": isGroup ? state.activeChat.id : "",
-      },
-      bodyText
-    );
-    const resp = await fetch("/api/custom/send", {
-      method: "POST",
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
-      body: frameBytes,
-    });
-    if (!resp.ok) {
+    try {
+      const frameBytes = encodeCsenFrame(frame);
+      const resp = await fetch("/csen", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/octet-stream" }),
+        body: frameBytes,
+      });
+      if (!resp.ok) {
+        alert("Send failed — check your connection.");
+        return;
+      }
+      // Pull our own saved message immediately so it renders with server seq_id & ts
+      await syncOnceHttp();
+    } catch (_) {
       alert("Send failed — check your connection.");
     }
   }
@@ -467,7 +607,7 @@ tabRegister.addEventListener("click", () => {
 authForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   authError.hidden = true;
-  const endpoint = state.authMode === "register" ? "/api/register" : "/api/login";
+  const endpoint = state.authMode === "register" ? "/register" : "/login";
   try {
     const resp = await fetch(endpoint, {
       method: "POST",
@@ -478,16 +618,16 @@ authForm.addEventListener("submit", async (e) => {
       }),
     });
     const data = await resp.json();
-    if (!resp.ok || !data.ok) {
-      authError.textContent = data.error || "Authentication failed.";
+    if (!resp.ok || !data.token) {
+      authError.textContent = data.detail || data.error || "Authentication failed.";
       authError.hidden = false;
       return;
     }
 
     state.username = data.username;
     state.token = data.token;
-    state.users = data.users || [];
-    state.groups = data.groups || [];
+    state.users = [];
+    state.groups = [];
     state.messagesByChat = {};
     state.unreadByChat = {};
     state.seenClientMsgIds = new Set();
@@ -497,8 +637,16 @@ authForm.addEventListener("submit", async (e) => {
     meLabel.textContent = state.username;
     authScreen.hidden = true;
     chatScreen.hidden = false;
-    renderSidebar();
+    chatHeader.textContent = "Select a user or group to start chatting";
+    messagesBox.innerHTML =
+      '<div class="empty-state">Choose a conversation from the left menu.</div>';
+    messageForm.hidden = true;
+
+    await refreshUsersAndGroups();
     startActiveTransport();
+
+    if (state.rosterTimer) clearInterval(state.rosterTimer);
+    state.rosterTimer = setInterval(refreshUsersAndGroups, 5000);
   } catch (_) {
     authError.textContent = "Could not reach the server.";
     authError.hidden = false;
@@ -508,19 +656,25 @@ authForm.addEventListener("submit", async (e) => {
 protocolSelect.addEventListener("change", () => {
   const prev = state.protocol;
   state.protocol = protocolSelect.value;
-  if (prev === "HTTP-CUSTOM") {
-    fetch(`/api/custom/disconnect?session_id=${encodeURIComponent(state.sessionId)}`, {
+  if (prev === "HTTP-CUSTOM" && state.token) {
+    fetch("/csen/disconnect", {
       method: "POST",
+      headers: authHeaders(),
     }).catch(() => {});
   }
   startActiveTransport();
 });
 
 logoutBtn.addEventListener("click", () => {
-  if (state.protocol === "HTTP-CUSTOM") {
-    fetch(`/api/custom/disconnect?session_id=${encodeURIComponent(state.sessionId)}`, {
+  if (state.protocol === "HTTP-CUSTOM" && state.token) {
+    fetch("/csen/disconnect", {
       method: "POST",
+      headers: authHeaders(),
     }).catch(() => {});
+  }
+  if (state.rosterTimer) {
+    clearInterval(state.rosterTimer);
+    state.rosterTimer = null;
   }
   stopTransports();
   state.token = null;
@@ -539,7 +693,7 @@ refreshUsersBtn.addEventListener("click", refreshUsersAndGroups);
 messageForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = messageInput.value;
-  if (!text) return;
+  if (!text.trim()) return;
   messageInput.value = "";
   await sendChatMessage(text);
 });
@@ -581,18 +735,17 @@ groupForm.addEventListener("submit", async (e) => {
   ).map((el) => el.value);
 
   try {
-    const resp = await fetch("/api/groups", {
+    const resp = await fetch("/groups", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
-        token: state.token,
         name: groupNameInput.value.trim(),
         members: selected,
       }),
     });
     const data = await resp.json();
     if (!resp.ok || !data.ok) {
-      groupError.textContent = data.error || "Could not create group.";
+      groupError.textContent = data.detail || data.error || "Could not create group.";
       groupError.hidden = false;
       return;
     }
