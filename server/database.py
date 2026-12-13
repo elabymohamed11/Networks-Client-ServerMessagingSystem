@@ -1,8 +1,12 @@
 import sqlite3, os, hashlib, hmac, time
+from pathlib import Path
 import secrets
-from protocols import base 
- 
-conn = sqlite3.connect("chat.db", check_same_thread=False)
+from protocols import base
+
+DB_PATH = Path(__file__).resolve().parent.parent / "Database" / "chat.db"
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
 conn.row_factory = sqlite3.Row
 conn.executescript("""      
 CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, salt BLOB, pw_hash BLOB);
