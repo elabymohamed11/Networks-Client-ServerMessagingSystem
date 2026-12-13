@@ -31,6 +31,7 @@ dt { color:var(--soft); } dd { margin:0; font-size:1.75rem; font-weight:600; }
   <p id="status" role="status">Connecting…</p>
   <section>
     <h2>Traffic over the last 60 seconds</h2>
+    <!-- The graph: two lines, received and sent -->
     <svg viewBox="0 0 590 100" preserveAspectRatio="none" aria-label="Bytes per second in and out">
       <polyline id="lineIn" stroke="var(--in)"/>
       <polyline id="lineOut" stroke="var(--out)" stroke-dasharray="6 3"/>
@@ -42,6 +43,7 @@ dt { color:var(--soft); } dd { margin:0; font-size:1.75rem; font-weight:600; }
     </div>
   </section>
   <section>
+    <!-- The six numbers on screen -->
     <dl>
       <div><dt>Active connections</dt><dd id="conns">–</dd></div>
       <div><dt>Messages accepted</dt><dd id="msgs">–</dd></div>
@@ -54,9 +56,11 @@ dt { color:var(--soft); } dd { margin:0; font-size:1.75rem; font-weight:600; }
 </main>
 <script>
 const $ = id => document.getElementById(id);
+// Keeps the last 60 readings for the graph
 const history = Array.from({length: 60}, () => [0, 0]);
 let last = null;
 
+// Turns raw bytes into B, KB or MB
 function size(n) {
   if (n < 1024) return Math.round(n) + " B";
   if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
@@ -66,23 +70,28 @@ function duration(s) {
   s = Math.floor(s);
   return `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m ${s % 60}s`;
 }
+// Runs about every second, no page reload
 async function update() {
   try {
+    // Get the latest numbers from the server
     const res = await fetch("/metrics", {cache: "no-store", signal: AbortSignal.timeout(3000)});
     if (!res.ok) throw new Error(res.status);
     const m = await res.json();
+    // Speed = change in bytes / change in time
     let rate = [0, 0];
     const dt = last ? m.uptime_seconds - last.uptime_seconds : 0;
     if (dt > 0) rate = [(m.bytes_in - last.bytes_in) / dt, (m.bytes_out - last.bytes_out) / dt];
     last = m;
     history.push(rate);
     history.shift();
+    // Scale to the highest value and redraw both lines
     const peak = Math.max(1, ...history.flat());
     ["lineIn", "lineOut"].forEach((id, k) =>
       $(id).setAttribute("points", history.map((h, i) => `${i * 10},${98 - h[k] / peak * 94}`).join(" ")));
     $("rateIn").textContent = size(rate[0]);
     $("rateOut").textContent = size(rate[1]);
     $("peak").textContent = size(Math.max(...history.flat()));
+    // Put each number on the screen
     $("conns").textContent = m.active_connections;
     $("msgs").textContent = m.total_messages;
     $("latency").textContent = (m.avg_latency_ms ?? 0).toFixed(2) + " ms";
@@ -91,10 +100,12 @@ async function update() {
     $("up").textContent = duration(m.uptime_seconds);
     $("status").textContent = "Live, updating every second";
     $("status").className = "";
+  // Server unreachable: show a warning, keep retrying
   } catch {
     $("status").textContent = "Can’t reach the server. Check that uvicorn is running; retrying…";
     $("status").className = "down";
   }
+  // Schedule the next refresh in 1 second
   setTimeout(update, 1000);
 }
 update();
