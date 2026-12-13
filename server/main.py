@@ -10,6 +10,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, 
 from pydantic import BaseModel
 
 from protocols import base, http_protocol_b, ws_json
+from server import auth
 from server import database as storage
 from server.connection_manager import ConnectionManager
 from server.metrics import Metrics
@@ -52,7 +53,7 @@ app = FastAPI(lifespan=lifespan)
 def get_user(authorization: str = Header(None)):
     """Who is asking? Reads the token from the 'Authorization: Bearer <token>' header."""
     token = (authorization or "").removeprefix("Bearer ").strip()
-    user = storage.user_for_token(token)
+    user = auth.user_for_token(token)
     if not user:
         raise HTTPException(status_code=401, detail="invalid token")
     return user
@@ -119,7 +120,7 @@ def register(c: Credentials):
     name = c.username.strip().lower()
     if not name or "\n" in name or len(c.password) < 4:
         raise HTTPException(status_code=400, detail="Username required, password at least 4 characters")
-    if not storage.register(name, c.password):
+    if not auth.register(name, c.password):
         raise HTTPException(status_code=409, detail="Username already taken")
     return {"ok": True, "username": name}
 
@@ -127,9 +128,9 @@ def register(c: Credentials):
 @app.post("/login")
 def login(c: Credentials):
     name = c.username.strip().lower()
-    if not storage.check_login(name, c.password):
+    if not auth.check_login(name, c.password):
         raise HTTPException(status_code=401, detail="Wrong username or password")
-    return {"token": storage.create_token(name), "username": name}
+    return {"token": auth.create_token(name), "username": name}
 
 
 
@@ -240,7 +241,7 @@ async def replay(ws, user, since):
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket, token: str = "", since: int = 0):
     """Protocol A: one WebSocket per phone, one JSON message per frame."""
-    user = storage.user_for_token(token)
+    user = auth.user_for_token(token)
     if not user:
         await ws.close(code=4401)
         return

@@ -1,6 +1,5 @@
-import sqlite3, os, hashlib, hmac, time
+import sqlite3, time
 from pathlib import Path
-import secrets
 from protocols import base
 
 DB_PATH = Path(__file__).resolve().parent.parent / "Database" / "chat.db"
@@ -27,36 +26,6 @@ for col in ("kind TEXT DEFAULT 'chat'", "deleted INTEGER DEFAULT 0"):
 conn.commit()
 
 # ---------- users ----------
-def _hash(password, salt):
-    return hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
-
-def register(username, password):
-    username = username.strip()
-    if not username or not password or group_exists(username):
-        return False
-    salt = os.urandom(16)                    # random "salt": same password, different hash
-    try:
-        conn.execute("INSERT INTO users VALUES(?,?,?)", (username, salt, _hash(password, salt)))
-        conn.commit()
-        return True
-    except sqlite3.IntegrityError:           # name already taken
-        return False
-
-def check_login(username, password):
-    row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-    if not row:
-        return False
-    return hmac.compare_digest(_hash(password, row["salt"]), row["pw_hash"])
-def create_token(username):
-    token = secrets.token_hex(16)
-    conn.execute("INSERT INTO tokens VALUES(?,?)", (token, username))  # remember who owns it
-    conn.commit()
-    return token
-
-def user_for_token(token):
-    row = conn.execute("SELECT username FROM tokens WHERE token=?", (token,)).fetchone()
-    return row["username"] if row else None
-
 def user_exists(name):
     return conn.execute("SELECT 1 FROM users WHERE username=?", (name,)).fetchone() is not None
 
