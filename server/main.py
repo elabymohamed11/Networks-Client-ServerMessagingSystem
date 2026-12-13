@@ -199,7 +199,7 @@ def my_groups(user: str = Depends(get_user)):
 @app.post("/csen")
 async def csen_endpoint(request: Request, user: str = Depends(get_user)):
     """Protocol B: the request body is one CSEN/1.0 frame (CHAT or SYNC)."""
-    manager.touch_poll(user)
+    manager.touch_poll(user)                      #make sure user is active
     def reply(data, status=200):
         metrics.record_out(len(data))
         return Response(data, status_code=status, media_type="application/octet-stream")
