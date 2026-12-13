@@ -1,6 +1,9 @@
 import asyncio
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
+import socket
+import time
 
 from fastapi.responses import FileResponse
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -14,8 +17,30 @@ metrics = Metrics()
 manager = ConnectionManager()
 
 
+def _get_lan_ip() -> str:
+    """Best-effort detection of the laptop's local Wi-Fi/hotspot IPv4 address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except Exception:
+            return "127.0.0.1"
+
+
 @asynccontextmanager
 async def lifespan(app):
+    port = os.environ.get("PORT", "8000")
+    lan_ip = _get_lan_ip()
+    print("\n================ CSEN 503 Chat Server ================")
+    print(f"  Localhost Client : http://127.0.0.1:{port}/")
+    print(f"  Phone Join Link  : http://{lan_ip}:{port}/")
+    print(f"  Live Dashboard   : http://127.0.0.1:{port}/dashboard")
+    print(f"  LAN Dashboard    : http://{lan_ip}:{port}/dashboard")
+    print(f"  Metrics JSON     : http://127.0.0.1:{port}/metrics")
+    print("======================================================\n", flush=True)
     task = asyncio.create_task(manager.heartbeat_loop())   # start the heartbeat with the server
     yield
     task.cancel()
@@ -46,6 +71,7 @@ def error_frame(code, cid=None):
 
 async def handle_chat(user, frame):
     """Check, save and deliver one CHAT. Returns the ACK or ERROR to send back. Used by both protocols."""
+    t0 = time.perf_counter()
     cid, to, body = frame["client_msg_id"], frame["recipient"], frame["body"]
     chat_type = frame["chat_type"]
     if not isinstance(cid, str) or not cid or len(cid) > 64 or "\n" in cid or cid.startswith("del:"):
@@ -65,6 +91,7 @@ async def handle_chat(user, frame):
         sent = await manager.send_to(storage.who_gets(row), storage.row_to_msg(row))
         metrics.record_out(sent)
         metrics.record_message()
+        metrics.record_latency((time.perf_counter() - t0) * 1000.0)
     return {"type": base.ACK, "client_msg_id": cid, "seq_id": row["seq"]}
 
 async def handle_delete(user, frame):

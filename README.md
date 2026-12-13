@@ -15,7 +15,6 @@ A chat system for phones on the same Wi-Fi network. One laptop runs the server; 
 | `server/` | Routes, connection manager, database, metrics |
 | `protocols/` | Message types, encoders and decoders |
 | `tests/` | Protocol tests |
-| `perf/` | Performance script and results |
 | `docs/` | Design document (`report.pdf`) |
 
 ## Run
