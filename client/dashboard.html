@@ -45,6 +45,7 @@ dt { color:var(--soft); } dd { margin:0; font-size:1.75rem; font-weight:600; }
     <dl>
       <div><dt>Active connections</dt><dd id="conns">–</dd></div>
       <div><dt>Messages accepted</dt><dd id="msgs">–</dd></div>
+      <div><dt>Avg latency</dt><dd id="latency">–</dd></div>
       <div><dt>Total received</dt><dd id="totalIn">–</dd></div>
       <div><dt>Total sent</dt><dd id="totalOut">–</dd></div>
       <div><dt>Uptime</dt><dd id="up">–</dd></div>
@@ -84,6 +85,7 @@ async function update() {
     $("peak").textContent = size(Math.max(...history.flat()));
     $("conns").textContent = m.active_connections;
     $("msgs").textContent = m.total_messages;
+    $("latency").textContent = (m.avg_latency_ms ?? 0).toFixed(2) + " ms";
     $("totalIn").textContent = size(m.bytes_in);
     $("totalOut").textContent = size(m.bytes_out);
     $("up").textContent = duration(m.uptime_seconds);

@@ -1,58 +1,78 @@
 import asyncio
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
+import socket
+import time
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
 
 from protocols import base, http_protocol_b, ws_json
+from server import auth
 from server import database as storage
 from server.connection_manager import ConnectionManager
 from server.metrics import Metrics
-
 metrics = Metrics()
 manager = ConnectionManager()
 
 
+def _get_lan_ip() -> str:
+    """Best-effort detection of the laptop's local Wi-Fi/hotspot IPv4 address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except Exception:
+            return "127.0.0.1"
+
+
 @asynccontextmanager
 async def lifespan(app):
-    task = asyncio.create_task(manager.heartbeat_loop())  # start the heartbeat with the server
+    port = os.environ.get("PORT", "8000")
+    lan_ip = _get_lan_ip()
+    print("\n================ CSEN 503 Chat Server ================")
+    print(f"  Localhost Client : http://127.0.0.1:{port}/")
+    print(f"  Phone Join Link  : http://{lan_ip}:{port}/")
+    print(f"  Live Dashboard   : http://127.0.0.1:{port}/dashboard")
+    print(f"  LAN Dashboard    : http://{lan_ip}:{port}/dashboard")
+    print(f"  Metrics JSON     : http://127.0.0.1:{port}/metrics")
+    print("======================================================\n", flush=True)
+    task = asyncio.create_task(manager.heartbeat_loop())   # start the heartbeat with the server
     yield
     task.cancel()
 
 
 app = FastAPI(lifespan=lifespan)
 
-CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
 
-
-def _extract_token(authorization: str | None) -> str:
-    return (authorization or "").removeprefix("Bearer ").strip()
-
-
-def get_user(authorization: str = Header(None)) -> str:
+def get_user(authorization: str = Header(None)):
     """Who is asking? Reads the token from the 'Authorization: Bearer <token>' header."""
-    token = _extract_token(authorization)
-    user = storage.user_for_token(token)
+    token = (authorization or "").removeprefix("Bearer ").strip()
+    user = auth.user_for_token(token)
     if not user:
         raise HTTPException(status_code=401, detail="invalid token")
     return user
 
 
-def error_msg(code: str, cid: str | None = None) -> dict:
+def error_msg(code, cid=None):
     msg = {"type": base.ERROR, "code": code}
     if cid is not None:
         msg["client_msg_id"] = cid
     return msg
 
 
-def error_frame(code: str, cid: str | None = None) -> str:
+def error_frame(code, cid=None):
     return ws_json.encode(error_msg(code, cid))
 
 
-async def handle_chat(user: str, frame: dict) -> dict:
+async def handle_chat(user, frame):
     """Check, save and deliver one CHAT. Returns the ACK or ERROR to send back. Used by both protocols."""
+    t0 = time.perf_counter()
     cid, to, body = frame["client_msg_id"], frame["recipient"], frame["body"]
     chat_type = frame["chat_type"]
     if not isinstance(cid, str) or not cid or len(cid) > 64 or "\n" in cid or cid.startswith("del:"):
@@ -72,10 +92,10 @@ async def handle_chat(user: str, frame: dict) -> dict:
         sent = await manager.send_to(storage.who_gets(row), storage.row_to_msg(row))
         metrics.record_out(sent)
         metrics.record_message()
+        metrics.record_latency((time.perf_counter() - t0) * 1000.0)
     return {"type": base.ACK, "client_msg_id": cid, "seq_id": row["seq"]}
 
-
-async def handle_delete(user: str, frame: dict) -> dict:
+async def handle_delete(user, frame):
     """Delete one of the user's own messages for everyone. Returns ACK or ERROR."""
     cid = frame["client_msg_id"]
     try:
@@ -90,7 +110,6 @@ async def handle_delete(user: str, frame: dict) -> dict:
         print("delete error:", e)
         return error_msg("server_error")
 
-
 class Credentials(BaseModel):
     username: str
     password: str
@@ -101,22 +120,22 @@ def register(c: Credentials):
     name = c.username.strip().lower()
     if not name or "\n" in name or len(c.password) < 4:
         raise HTTPException(status_code=400, detail="Username required, password at least 4 characters")
-    if not storage.register(name, c.password):
+    if not auth.register(name, c.password):
         raise HTTPException(status_code=409, detail="Username already taken")
-    return {"ok": True, "username": name, "token": storage.create_token(name)}
+    return {"ok": True, "username": name}
 
 
 @app.post("/login")
 def login(c: Credentials):
     name = c.username.strip().lower()
-    if not storage.check_login(name, c.password):
+    if not auth.check_login(name, c.password):
         raise HTTPException(status_code=401, detail="Wrong username or password")
-    return {"ok": True, "token": storage.create_token(name), "username": name}
+    return {"token": auth.create_token(name), "username": name}
+
 
 
 class GroupIn(BaseModel):
     name: str
-    members: list[str] = Field(default_factory=list)
 
 
 class MemberIn(BaseModel):
@@ -128,86 +147,60 @@ def create_group(g: GroupIn, user: str = Depends(get_user)):
     name = g.name.strip()
     if not name or "\n" in name:
         raise HTTPException(status_code=400, detail="Group name required")
-    if storage.group_exists(name) or storage.user_exists(name):  # a name must be unique
+    if storage.group_exists(name) or storage.user_exists(name):   # a name must be unique
         raise HTTPException(status_code=409, detail="Name already taken")
-    member_list = [user]
-    for m in g.members:
-        clean = m.strip().lower()
-        if clean and clean != user:
-            if not storage.user_exists(clean):
-                raise HTTPException(status_code=404, detail=f"Unknown user: {clean}")
-            if clean not in member_list:
-                member_list.append(clean)
-    storage.create_group(name, member_list)
-    return {"ok": True, "group": name, "members": storage.group_members(name)}
-
+    storage.create_group(name, [user])            # the creator is the first member
+    return {"group": name}
 
 @app.post("/groups/{group}/members")
 def add_member(group: str, m: MemberIn, user: str = Depends(get_user)):
-    if not storage.is_member(group, user):
+    if not storage.is_member(group,user):
         raise HTTPException(status_code=403, detail="Only members can add people")
-    new = m.username.strip().lower()
+    new=m.username.strip().lower()
     if not storage.user_exists(new):
         raise HTTPException(status_code=404, detail="Unknown user")
-    storage.create_group(group, [new])
-    return {"ok": True, "members": storage.group_members(group)}
+    storage.create_group(group,[new])
+    return {"ok": True}
 
 
-@app.get("/")
-def index():
-    return FileResponse(CLIENT_DIR / "index.html")
-
-
-@app.get("/app.js")
-def app_js():
-    return FileResponse(CLIENT_DIR / "app.js", media_type="application/javascript")
-
-
-@app.get("/style.css")
-def style_css():
-    return FileResponse(CLIENT_DIR / "style.css", media_type="text/css")
+DASHBOARD = Path(__file__).resolve().parent.parent / "client" / "dashboard.html"
 
 
 @app.get("/dashboard")
 def dashboard():
-    return FileResponse(CLIENT_DIR / "dashboard.html")
+    return FileResponse(DASHBOARD)
 
+CLIENT = Path(__file__).resolve().parent.parent / "client" / "index.html"
+
+@app.get("/")
+def index():
+    return FileResponse(CLIENT)
+
+@app.get("/app.js")
+def app_js():
+    return FileResponse(CLIENT.parent / "app.js")
+
+@app.get("/style.css")
+def style_css():
+    return FileResponse(CLIENT.parent / "style.css")
 
 @app.get("/metrics")
 def get_metrics():
     return metrics.snapshot(active_connections=manager.count())
 
-
 @app.get("/users")
 def users(user: str = Depends(get_user)):
     return [u for u in storage.list_users() if u != user]
 
-
 @app.get("/groups")
 def my_groups(user: str = Depends(get_user)):
-    return [
-        {"name": g, "members": storage.group_members(g)}
-        for g in storage.groups_of(user)
-    ]
-
-
-@app.post("/csen/disconnect")
-def csen_disconnect(authorization: str = Header(None), user: str = Depends(get_user)):
-    """Immediately mark a Protocol B polling session as disconnected."""
-    manager.remove_poll(_extract_token(authorization))
-    return {"ok": True}
-
+    return storage.groups_of(user)
 
 @app.post("/csen")
-async def csen_endpoint(
-    request: Request,
-    authorization: str = Header(None),
-    user: str = Depends(get_user),
-):
-    """Protocol B: the request body is one CSEN/1.0 frame (CHAT, SYNC, or DELETE)."""
-    manager.touch_poll(_extract_token(authorization))
-
-    def reply(data: bytes, status: int = 200):
+async def csen_endpoint(request: Request, user: str = Depends(get_user)):
+    """Protocol B: the request body is one CSEN/1.0 frame (CHAT or SYNC)."""
+    manager.touch_poll(user)
+    def reply(data, status=200):
         metrics.record_out(len(data))
         return Response(data, status_code=status, media_type="application/octet-stream")
 
@@ -220,15 +213,12 @@ async def csen_endpoint(
     except ValueError:
         return reply(http_protocol_b.encode(error_msg("bad_frame")), 400)
 
-    if frame["type"] == base.SYNC:
+    if frame["type"] == base.SYNC: 
         missed = storage.messages_since(user, frame["since_seq"])
         return reply(b"".join(http_protocol_b.encode(m) for m in missed))
     if frame["type"] == base.DELETE:
         result = await handle_delete(user, frame)
-        return reply(
-            http_protocol_b.encode(result),
-            400 if result["type"] == base.ERROR else 200,
-        )
+        return reply(http_protocol_b.encode(result), 400 if result["type"] == base.ERROR else 200)
     if frame["type"] != base.CHAT:
         return reply(http_protocol_b.encode(error_msg("unknown_type")), 400)
 
@@ -241,28 +231,22 @@ async def csen_endpoint(
     return reply(http_protocol_b.encode(result), status)
 
 
-async def replay(ws: WebSocket, user: str, since: int) -> None:
+async def replay(ws, user, since):
     """Send every message this user missed (seq_id > since)."""
     for m in storage.messages_since(user, since):
         text = ws_json.encode(m)
         await ws.send_text(text)
         metrics.record_out(ws_json.wire_size(text))
 
-
-async def _send_ws(ws: WebSocket, text: str) -> None:
-    await ws.send_text(text)
-    metrics.record_out(ws_json.wire_size(text))
-
-
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket, token: str = "", since: int = 0):
     """Protocol A: one WebSocket per phone, one JSON message per frame."""
-    user = storage.user_for_token(token)
+    user = auth.user_for_token(token)
     if not user:
         await ws.close(code=4401)
         return
     await ws.accept()
-    manager.add(user, ws, session_key=token)
+    manager.add(user, ws)
     try:
         await replay(ws, user, since)
         while True:
@@ -272,7 +256,7 @@ async def ws_endpoint(ws: WebSocket, token: str = "", since: int = 0):
             try:
                 frame = ws_json.decode(text)
             except ValueError:
-                await _send_ws(ws, error_frame("bad_frame"))
+                await ws.send_text(error_frame("bad_frame"))
                 continue
             kind = frame["type"]
             if kind == base.PONG:
@@ -281,17 +265,17 @@ async def ws_endpoint(ws: WebSocket, token: str = "", since: int = 0):
                 await replay(ws, user, frame["since_seq"])
                 continue
             if kind == base.DELETE:
-                await _send_ws(ws, ws_json.encode(await handle_delete(user, frame)))
+                await ws.send_text(ws_json.encode(await handle_delete(user, frame)))
                 continue
             if kind != base.CHAT:
-                await _send_ws(ws, error_frame("unknown_type"))
+                await ws.send_text(error_frame("unknown_type"))
                 continue
             try:
                 answer = await handle_chat(user, frame)
             except Exception as e:
                 print("chat error:", e)
                 answer = error_msg("server_error", frame.get("client_msg_id"))
-            await _send_ws(ws, ws_json.encode(answer))
+            await ws.send_text(ws_json.encode(answer))
     except WebSocketDisconnect:
         pass
     except Exception as e:
